@@ -909,8 +909,8 @@ mod tests {
     use sqlx::Connection;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    use std::io::{Cursor, ErrorKind, Write};
-    use std::net::TcpListener;
+    use std::io::{Cursor, ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::symlink;
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -1375,6 +1375,21 @@ mod tests {
     }
 
     #[test]
+    fn http_fixture_waits_for_a_request_that_arrives_after_accept() {
+        let (origin, server) = serve_http(vec![json_response(r#"{"version":"13.12.4"}"#)]);
+        let mut client = TcpStream::connect(origin.trim_start_matches("http://")).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        client
+            .write_all(b"GET /api/version HTTP/1.1\r\nHost: fixture\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+
+        assert_eq!(server.join().unwrap(), ["GET /api/version HTTP/1.1"]);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[test]
     #[ignore = "D-008 host action: read-only live DB, canonical JSONL, and localhost API smoke"]
     fn real_hybrid_source_matches_by_counts_and_hashes_without_content_output() {
         tauri::async_runtime::block_on(async {
@@ -1633,6 +1648,9 @@ mod tests {
                         Err(error) => panic!("bounded fixture accept failed: {error}"),
                     }
                 };
+                // macOS hands back accepted streams in the listener's non-blocking mode,
+                // which would bypass the read timeout below and race the client's request.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
