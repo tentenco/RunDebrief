@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
 import i18n from "../i18n";
 import type { RecoveryItem, RecoverySnapshot } from "../types";
 import { RecoveryView } from "./RecoveryView";
@@ -95,9 +102,105 @@ function makeSnapshot(): RecoverySnapshot {
   };
 }
 
+function recoveryProps(): ComponentProps<typeof RecoveryView> {
+  return {
+    snapshot: makeSnapshot(),
+    loading: false,
+    refreshing: false,
+    error: null,
+    windowMinutes: 120,
+    triage: {},
+    toolFilter: "all",
+    query: "",
+    onWindowChange: vi.fn(),
+    onRetry: vi.fn(),
+    onResumeInTerminal: vi.fn().mockResolvedValue(false),
+    onCopyText: vi.fn().mockResolvedValue(true),
+    onInspectProject: vi.fn(),
+    onSetItemTriage: vi.fn(),
+    onClearTriage: vi.fn(),
+    onClearFilters: vi.fn(),
+  };
+}
+
 describe("RecoveryView", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
+  });
+
+  it("distinguishes an empty search from completion and retries stale data without exposing errors", () => {
+    const props = recoveryProps();
+    const { rerender } = render(
+      <RecoveryView {...props} query="no match here" />,
+    );
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear Filters" }));
+    expect(props.onClearFilters).toHaveBeenCalledOnce();
+    rerender(
+      <RecoveryView
+        {...props}
+        query="RTL beta"
+        error="PRIVATE_FAILURE"
+        windowMinutes={30}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("2h before boot");
+    expect(screen.queryByText(/PRIVATE_FAILURE/)).toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Beta Visual QA" }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button"));
+    expect(props.onRetry).toHaveBeenCalledOnce();
+  });
+
+  it("shows matching blockers and later steps and finds hits outside the pending tab", () => {
+    const props = recoveryProps();
+    const item = props.snapshot!.items[0]!;
+    item.blockedReason = "Approval needed";
+    item.nextSteps = ["Review", "Validate", "Deploy preview"];
+    const { rerender } = render(
+      <RecoveryView {...props} query="approval preview" />,
+    );
+    expect(screen.getByText(/Approval needed/)).toBeInTheDocument();
+    expect(screen.getByText("Deploy preview")).toBeInTheDocument();
+    rerender(<RecoveryView {...props} query="Gamma" />);
+    fireEvent.click(screen.getByRole("button", { name: /All.*1/ }));
+    expect(
+      screen.getByRole("heading", { name: "Gamma Proposals" }),
+    ).toBeInTheDocument();
+  });
+
+  it("selects with arrows, leaves a failed launch pending, restores one mark, and asks before clearing all", async () => {
+    const props = recoveryProps();
+    const { rerender } = render(<RecoveryView {...props} />);
+    const queue = screen.getByRole("list", {
+      name: /interrupted agent sessions/,
+    });
+    fireEvent.keyDown(
+      within(queue).getByRole("button", { name: /Alpha Localized Blog/ }),
+      { key: "ArrowDown" },
+    );
+    expect(
+      screen.getByRole("heading", { name: "Beta Visual QA" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Resume in Terminal" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Resume in Terminal" }),
+      ).toBeEnabled(),
+    );
+    expect(props.onSetItemTriage).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss Beta Visual QA" }),
+    );
+    expect(props.onSetItemTriage).toHaveBeenCalledWith(202, "dismissed");
+    rerender(<RecoveryView {...props} triage={{ 202: "dismissed" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Undo mark" }));
+    expect(props.onSetItemTriage).toHaveBeenCalledWith(202, null);
+    fireEvent.click(screen.getByRole("button", { name: "Reset checkmarks" }));
+    expect(props.onClearTriage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear all marks" }));
+    expect(props.onClearTriage).toHaveBeenCalledOnce();
   });
 
   it("renders pending interrupted cards, resumes in terminal, copies continuation prompt, and switches tabs", async () => {
@@ -124,11 +227,14 @@ describe("RecoveryView", () => {
         onInspectProject={onInspectProject}
         onSetItemTriage={onSetItemTriage}
         onClearTriage={vi.fn()}
+        onClearFilters={vi.fn()}
       />,
     );
 
     // Pending tab shows 2 pre-reboot items (not the restarted one)
-    expect(screen.getByText("Alpha Localized Blog")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Alpha Localized Blog" }),
+    ).toBeInTheDocument();
     expect(screen.getByText("Beta Visual QA")).toBeInTheDocument();
     expect(screen.queryByText("Gamma Proposals")).not.toBeInTheDocument();
     expect(
@@ -150,10 +256,15 @@ describe("RecoveryView", () => {
     });
 
     // Clicking Copy Continuation Prompt copies structured prompt text
+    fireEvent.click(
+      within(
+        screen.getByRole("list", { name: /interrupted agent sessions/ }),
+      ).getByRole("button", { name: /Beta Visual QA/ }),
+    );
     const copyPromptButtons = screen.getAllByRole("button", {
       name: "Copy Continuation Prompt",
     });
-    fireEvent.click(copyPromptButtons[1]!);
+    fireEvent.click(copyPromptButtons[0]!);
     await waitFor(() => {
       expect(onCopyText).toHaveBeenCalledWith(
         expect.stringContaining("Verify /ar RTL mobile viewport"),
@@ -172,7 +283,9 @@ describe("RecoveryView", () => {
 
     // Switching to Restarted tab shows already-live agent with PID
     fireEvent.click(screen.getByRole("tab", { name: "Restarted (1)" }));
-    expect(screen.getByText("Gamma Proposals")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Gamma Proposals" }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/PID 76594/)).toBeInTheDocument();
 
     // Switching lookback window invokes callback

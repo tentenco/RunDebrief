@@ -46,9 +46,8 @@ function createLazyDemoRepository(
       (await resolveInstance()).openTerminal(project),
     resumeAgentInTerminal: async (item) => {
       const instance = await resolveInstance();
-      if (instance.resumeAgentInTerminal) {
-        await instance.resumeAgentInTerminal(item);
-      }
+      if (!instance.resumeAgentInTerminal) throw new Error("Resume unavailable");
+      await instance.resumeAgentInTerminal(item);
     },
     openEditor: async (project) => (await resolveInstance()).openEditor(project),
     openVisualStudioCode: async (project) =>

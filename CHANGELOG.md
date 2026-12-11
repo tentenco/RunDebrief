@@ -4,6 +4,16 @@ All notable changes to RunDebrief are documented here. The project retains exist
 
 ## [Unreleased]
 
+### Added
+
+- Crash Recovery groups interrupted Claude Code, Codex and Antigravity CLI sessions after a Mac restart. Review the last prompt, filter the queue, copy a handoff or resume one session in your terminal.
+- Overview opens the most recent unresolved blocker and remembers compact list spacing on this Mac.
+- The seven-day and 30-day usage charts show totals for the selected day and distinguish missing data from zero.
+
+### Fixed
+
+- Recovery keeps interrupted conversations in the same directory separate, even after a newer session starts. A failed terminal launch leaves the task pending.
+
 ### Changed
 
 - Public-release preparation remains in progress.

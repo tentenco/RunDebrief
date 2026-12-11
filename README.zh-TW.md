@@ -28,13 +28,17 @@
 
 RunDebrief 將支援的本機歷史整理成以專案為核心的 handoff：做了哪些變更、卡在哪裡、哪些檔案重要、下一步是什麼，以及摘要背後的原始對話。即使 session 不是由 RunDebrief 啟動，只要格式受到支援，它仍可觀察與整理。
 
-它不是編輯器、Terminal、Agent launcher，也不是繞過權限的遠端控制工具。它的任務是在保留底層 Agent 權限模型的前提下，提供可查證的證據與工作續接能力。
+你可以自行決定要接續哪段對話。按下「在終端機接續」後，RunDebrief 才會在本機執行接續指令。各工具沿用原本的權限設定。
 
 ## 目前可用功能
 
 目前的 alpha 是以 Tauri、React、TypeScript、Rust 與 SQLite 建構的 macOS 桌面 App。
 
 - 探索本機 Claude Code、Codex 與 Antigravity CLI 歷史，不修改原始檔案。
+- 在接手總覽直接開啟最近需要處理的專案。專案多時可切換精簡清單。
+- 重新開機後，進入「中斷救援」用 ↑ ↓ 逐項核對最後的提問與下一步。誤按略過可以還原，也可以複製符合篩選條件的待救援清單。
+- 接續前請核對對話 ID。缺少 ID 時，工具可能開啟同一目錄下的其他對話。還原標記無法停止已執行的指令。
+- 在用量圖上點選日期或按 ← → 查看各工具的用量。每段對話的 Token 都計入最後活動日，破折號代表缺少總量紀錄。
 - 依專案、供應商、時間與偵測到的 runtime 狀態整理工作。
 - 檢視摘要、阻塞事項、下一步、關鍵檔案與 token 使用證據。
 - 查看摘要背後最新的原始 user／assistant turns。
@@ -148,7 +152,8 @@ Launch daemon 只管理 `com.tenten.debrief-daemon`，不得修改其他 launchd
 
 ### 下一步
 
-- 透過真實使用者回饋提升 handoff 與搜尋品質。
+- 從救援任務直接前往原始對話，並核對中斷前的驗證結果。
+- 評估可自行開啟的歷史搜尋，讓使用者選擇索引範圍及移除方式。
 - 發布搭配 synthetic fixtures 的 adapter contract。
 - 依經證實的需求增加供應商。
 - 加入可匯出的 evidence-backed handoff。

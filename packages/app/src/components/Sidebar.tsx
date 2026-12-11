@@ -125,6 +125,7 @@ export const Sidebar = memo(function Sidebar({
           active={selection.kind === "recovery"}
           icon={<LifeBuoy />}
           label={t("sidebar.recovery")}
+          countLabel={t("crashRecovery.listLabel", { count: pendingRecoveryCount })}
           count={pendingRecoveryCount > 0 ? pendingRecoveryCount : undefined}
           onClick={() => onSelect({ kind: "recovery" })}
         />
@@ -222,6 +223,7 @@ interface SidebarItemProps {
   icon: React.ReactNode;
   label: string;
   count?: number;
+  countLabel?: string;
   shortcut?: number;
   keyboardShortcut?: string;
   title?: string;
@@ -233,6 +235,7 @@ function SidebarItem({
   icon,
   label,
   count,
+  countLabel,
   shortcut,
   keyboardShortcut,
   title,
@@ -266,7 +269,7 @@ function SidebarItem({
       {count !== undefined && (
         <span
           className="sidebar-count"
-          aria-label={t("sidebar.projectCount", { count })}
+          aria-label={countLabel ?? t("sidebar.projectCount", { count })}
         >
           {count}
         </span>

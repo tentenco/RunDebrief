@@ -39,6 +39,7 @@ export function AgentUsageCell({
   return (
     <span
       className={`agent-usage agent-usage-${variant}`}
+      data-tool={session?.tool}
       data-usage-state={
         usage
           ? usage.coverage === "partial"

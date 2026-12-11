@@ -334,6 +334,7 @@ export function DetailPanel({
         ) : (
           <div
             className="detail-title-skeleton"
+            role="status"
             aria-label={t("detail.loading")}
           />
         )}

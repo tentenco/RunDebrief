@@ -225,40 +225,37 @@ pub async fn load_recovery_snapshot_at(
         .await
         .map_err(|error| format!("Could not open Debrief database for recovery: {error}"))?;
 
-    // Pull latest session per (project_id, tool) across the last 72 hours (or since boot - window)
-    let cutoff_epoch = {
-        let from_now = now_epoch.saturating_sub(72 * 3600);
-        let from_boot = boot_epoch
-            .map(|boot| boot.saturating_sub(i64::from(window_minutes) * 60 + 3600))
-            .unwrap_or(from_now);
-        from_now.min(from_boot)
-    };
-    let cutoff_iso = format_epoch_utc(cutoff_epoch);
-
+    let window_seconds = i64::from(window_minutes) * 60;
+    let boot_start = boot_epoch.map(|boot| boot.saturating_sub(window_seconds));
+    let boot_end = boot_epoch.map(|boot| boot.saturating_add(PRE_REBOOT_CLOCK_SLACK_SECONDS));
     let rows = sqlx::query(
         r#"
-WITH ranked_tool_sessions AS (
-  SELECT s.id,
-         s.project_id,
-         s.tool,
-         s.source_path,
-         s.started_at,
-         s.ended_at,
-         s.git_branch,
-         ROW_NUMBER() OVER (
-           PARTITION BY s.project_id, s.tool
-           ORDER BY COALESCE(s.ended_at, s.started_at, '') DESC, s.id DESC
-         ) AS tool_rank
+WITH activity AS (
+  SELECT s.id, s.project_id, s.tool, s.source_path, s.started_at, s.ended_at, s.git_branch,
+         unixepoch(COALESCE(s.ended_at, s.started_at)) AS active_at
     FROM sessions s
     JOIN projects p ON p.id = s.project_id
    WHERE COALESCE(p.hidden, 0) = 0
-     AND COALESCE(s.ended_at, s.started_at, '') >= ?
+),
+eligible AS (
+  SELECT *, COALESCE(active_at BETWEEN ?1 AND ?2, 0) AS before_boot
+    FROM activity
+   WHERE active_at BETWEEN ?1 AND ?2 OR active_at BETWEEN ?3 AND ?4
+),
+ranked_tool_sessions AS (
+  SELECT *,
+         ROW_NUMBER() OVER (
+           PARTITION BY project_id, tool, before_boot
+           ORDER BY active_at DESC, id DESC
+         ) AS tool_rank,
+         COUNT(*) OVER (PARTITION BY project_id, tool) AS tool_count
+    FROM eligible
 ),
 candidate_sessions AS MATERIALIZED (
   SELECT *
     FROM ranked_tool_sessions
-   WHERE tool_rank = 1
-   ORDER BY COALESCE(ended_at, started_at, '') DESC, id DESC
+   WHERE before_boot OR tool_rank = 1
+   ORDER BY before_boot DESC, active_at DESC, id DESC
    LIMIT 120
 ),
 ranked_primary_summaries AS (
@@ -284,6 +281,7 @@ ranked_extractions AS (
      AND sm.session_id IN (SELECT id FROM candidate_sessions)
 )
 SELECT cs.id AS session_id,
+       cs.tool_rank, cs.tool_count, cs.active_at,
        cs.project_id,
        p.name AS project_name,
        p.path AS project_path,
@@ -302,6 +300,7 @@ SELECT cs.id AS session_id,
        sm.blocked_reason AS summary_blocked_reason,
        sm.acknowledged AS summary_acknowledged,
        ext.state_summary AS extraction_state,
+       unixepoch(live.detected_at) AS live_at,
        live.pid AS live_pid,
        live.tool AS live_tool
   FROM candidate_sessions cs
@@ -314,14 +313,16 @@ SELECT cs.id AS session_id,
  ORDER BY COALESCE(cs.ended_at, cs.started_at, '') DESC, cs.id DESC
         "#,
     )
-    .bind(&cutoff_iso)
+    .bind(boot_start)
+    .bind(boot_end)
+    .bind(now_epoch.saturating_sub(window_seconds))
+    .bind(now_epoch.saturating_add(PRE_REBOOT_CLOCK_SLACK_SECONDS))
     .fetch_all(&mut conn)
     .await
     .map_err(|error| format!("Could not query recent sessions for recovery: {error}"))?;
 
     let _ = conn.close().await;
 
-    let window_seconds = i64::from(window_minutes) * 60;
     let mut items = Vec::new();
     let mut seen_sessions = HashSet::new();
 
@@ -360,11 +361,13 @@ SELECT cs.id AS session_id,
         let live_pid: Option<i64> = row.try_get("live_pid").ok().flatten();
         let live_tool: Option<String> = row.try_get("live_tool").ok().flatten();
 
-        let activity_iso = ended_at.as_deref().or(started_at.as_deref());
-        let last_activity_epoch = activity_iso.and_then(parse_iso_to_epoch);
-
-        let is_running_this_tool =
-            live_pid.is_some() && live_tool.as_deref().map(|lt| lt == tool).unwrap_or(true);
+        let last_activity_epoch: Option<i64> = row.try_get("active_at").ok();
+        let live_at: Option<i64> = row.try_get("live_at").ok().flatten();
+        let only_candidate = row.try_get::<i64, _>("tool_count").ok() == Some(1);
+        let older_sibling = row.try_get::<i64, _>("tool_rank").unwrap_or(1) > 1;
+        let tool_active = live_pid.is_some()
+            && live_tool.as_deref() == Some(tool.as_str())
+            && boot_epoch.is_none_or(|boot| live_at.is_some_and(|seen| seen >= boot));
 
         let seconds_before_boot = match (boot_epoch, last_activity_epoch) {
             (Some(boot), Some(activity)) if activity <= boot + PRE_REBOOT_CLOCK_SLACK_SECONDS => {
@@ -380,7 +383,7 @@ SELECT cs.id AS session_id,
             .map(|activity| now_epoch.saturating_sub(activity) <= window_seconds)
             .unwrap_or(false);
 
-        // Skip sessions currently running that started/ended AFTER reboot (healthy active work).
+        let is_running_this_tool = tool_active && (!was_near_reboot || only_candidate);
         if is_running_this_tool && !was_near_reboot {
             continue;
         }
@@ -400,6 +403,9 @@ SELECT cs.id AS session_id,
             TailInspection::default()
         };
 
+        if older_sibling && !tail.in_flight {
+            continue;
+        }
         let signal = classify_signal(
             was_near_reboot,
             is_running_this_tool,
@@ -462,10 +468,6 @@ SELECT cs.id AS session_id,
             summary_id,
             acknowledged,
         });
-
-        if items.len() >= MAX_RECOVERY_ITEMS {
-            break;
-        }
     }
 
     items.sort_by(|a, b| {
@@ -481,6 +483,7 @@ SELECT cs.id AS session_id,
             })
             .then_with(|| b.session_id.cmp(&a.session_id))
     });
+    items.truncate(MAX_RECOVERY_ITEMS);
 
     Ok(RecoverySnapshot {
         boot_time_epoch_seconds: boot_epoch,
@@ -904,7 +907,8 @@ fn now_epoch_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn parse_iso_to_epoch(raw: &str) -> Option<i64> {
+#[cfg(test)]
+fn parse_iso_to_epoch(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 19 {
         return None;
@@ -951,6 +955,7 @@ pub fn parse_iso_to_epoch(raw: &str) -> Option<i64> {
     Some(epoch)
 }
 
+#[cfg(test)]
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
@@ -1159,6 +1164,37 @@ mod tests {
             assert_eq!(snapshot.items[1].project_name, "Beta");
             assert_eq!(snapshot.items[1].signal, "restarted");
             assert_eq!(snapshot.items[1].live_pid, Some(9999));
+
+            let sibling = dir.join("00000004-0000-4000-8000-000000000004.jsonl");
+            fs::copy(&codex_path, &sibling).unwrap();
+            let mut writer =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&db_path))
+                    .await
+                    .unwrap();
+            sqlx::query("INSERT INTO sessions (id, project_id, tool, source_path, started_at, ended_at) VALUES (12, 2, 'codex', ?, '2026-12-11T04:10:00Z', '2026-12-11T04:26:25.100Z'), (13, 2, 'codex', '/tmp/other.jsonl', '2026-12-11T04:31:00Z', '2026-12-11T04:57:30Z')")
+                .bind(sibling.to_str().unwrap())
+                .execute(&mut writer).await.unwrap();
+            writer.close().await.unwrap();
+            let multiple = load_recovery_snapshot_at(&db_path, Some(boot_epoch), now_epoch, 120)
+                .await
+                .unwrap();
+            assert_eq!(
+                multiple
+                    .items
+                    .iter()
+                    .map(|item| item.session_id)
+                    .collect::<Vec<_>>(),
+                vec![11, 12, 10]
+            );
+            assert!(multiple
+                .items
+                .iter()
+                .all(|item| item.signal == "pre-reboot"));
+            let without_boot = load_recovery_snapshot_at(&db_path, None, now_epoch, 120)
+                .await
+                .unwrap();
+            assert_eq!(without_boot.items.len(), 1);
+            assert_eq!(without_boot.items[0].signal, "in-flight");
         });
 
         let _ = fs::remove_dir_all(dir);

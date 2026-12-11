@@ -32,6 +32,19 @@ describe("UsageDashboard", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows the highest day first and moves to adjacent days without treating missing totals as zero", () => {
+    render(<UsageDashboard snapshot={usageDashboardFixture()} error={null} refreshing={false} toolFilter="all" onRetry={vi.fn()} />);
+    const bar = screen.getByRole("button", { name: /7月28日.*1,200,000/ });
+    expect(bar).toHaveAttribute("aria-pressed", "true");
+    const detail = document.querySelector(".usage-day-detail");
+    expect(detail).toHaveTextContent("1,200,000 tokens");
+    fireEvent.keyDown(bar, { key: "ArrowRight" });
+    expect(detail).toHaveTextContent("800,000 tokens");
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(detail).toHaveTextContent("查無當日用量");
+    expect(detail).not.toHaveTextContent("0 tokens");
+  });
+
   it("keeps tool and date controls aligned to every metric", () => {
     const snapshot = usageDashboardFixture({
       loadedAt: "2026-07-29T12:00:00.000Z",
@@ -445,7 +458,7 @@ describe("UsageDashboard", () => {
       screen.getByLabelText("觀測 Token: 2,500,000 tokens"),
     ).toBeInTheDocument();
     expect(
-      screen.getByLabelText("有總量的 Sessions: 5 / 10 個已索引 sessions 有 token 總量"),
+      screen.getByLabelText("有用量紀錄的對話: 已索引 10 段對話，其中 5 段有 Token 總量"),
     ).toBeInTheDocument();
     expect(screen.getByText("claude-sonnet-5-5")).toBeInTheDocument();
   });

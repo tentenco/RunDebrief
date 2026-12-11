@@ -94,6 +94,9 @@ export function useRecovery(
 
   useEffect(() => {
     void load(windowMinutes, false);
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [load, windowMinutes]);
 
   const setWindowMinutes = useCallback((next: RecoveryWindowMinutes) => {

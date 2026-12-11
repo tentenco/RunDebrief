@@ -27,7 +27,7 @@ export function DetailPanelLoader({
         </button>
         <div
           className="detail-title-skeleton"
-          aria-label={t("detail.loading")}
+          aria-hidden="true"
         />
       </header>
       <p className="sr-only" role="status">

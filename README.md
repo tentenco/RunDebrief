@@ -28,13 +28,17 @@ Coding agents can finish substantial work, but their context is often scattered 
 
 RunDebrief turns supported local histories into a project-first handoff: what changed, what is blocked, which files matter, what should happen next, and the original turns behind the summary. It can observe supported sessions even when it did not start them.
 
-It is not an editor, terminal, agent launcher, or remote-control bypass. Its job is continuity and inspectable evidence while preserving the permission model of the underlying agent.
+You decide which session to resume. RunDebrief runs the selected tool’s resume command in a local terminal only when you ask. The tool keeps its own permissions.
 
 ## What works today
 
 The current alpha is a macOS desktop app built with Tauri, React, TypeScript, Rust, and SQLite.
 
 - Discover local Claude Code, Codex, and Antigravity CLI histories without modifying them.
+- Open the most recent blocker from Overview. Switch to compact rows when you have many projects.
+- After a reboot, open Crash Recovery and use ↑ and ↓ to check the last prompt and next steps for each task. You can undo a dismissal or copy a checklist for the pending tasks that match your filters.
+- Check the session ID before resuming. If it’s missing, the CLI may reopen a different conversation in the same folder. Undoing a mark in the queue won’t stop a running command.
+- Select a day in Usage with a click or the arrow keys. Each session’s tokens count toward its last active day. A dash means the tool supplied no total.
 - Organize runs by project, provider, recency, and detected runtime state.
 - Review summaries, blockers, next steps, key files, and usage evidence.
 - Inspect the latest original user and assistant turns behind a summary.
@@ -148,7 +152,8 @@ The launch daemon owns only `com.tenten.debrief-daemon`; it must not modify othe
 
 ### Next
 
-- Improve handoff and search quality with real-user feedback.
+- Link recovered tasks to the original conversation and the checks that ran before interruption.
+- Evaluate opt-in history search with clear controls for what gets indexed and how to remove it.
 - Publish an adapter contract with synthetic fixtures.
 - Add providers based on demonstrated demand.
 - Add exportable evidence-backed handoffs.

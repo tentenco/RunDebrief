@@ -1,4 +1,4 @@
-import { AlertTriangle, Filter, LifeBuoy, RefreshCw, RotateCcw, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, CircleAlert, Clock3, Filter, Rows2, Rows3, LifeBuoy, RefreshCw, RotateCcw, Search, X } from "lucide-react";
 import type { TFunction } from "i18next";
 import {
   lazy,
@@ -146,6 +146,13 @@ export default function App({ repository: suppliedRepository }: AppProps) {
   const [sortOrder, setSortOrder] = useState(() =>
     readProjectSortPreference(window.localStorage),
   );
+  const [dense, setDense] = useState(() => {
+    try {
+      return window.localStorage.getItem("debrief-project-density") === "compact";
+    } catch {
+      return false;
+    }
+  });
   const [sidebarVisible, setSidebarVisible] = useState(() =>
     readSidebarVisibility(window.localStorage),
   );
@@ -300,6 +307,12 @@ export default function App({ repository: suppliedRepository }: AppProps) {
     }
     return { attention, running, total };
   }, [allProjects]);
+  const priorityProject = useMemo(() => {
+    if (selection.kind !== "all" || projectFiltersActive) return null;
+    return commandPaletteProjects.find((project) => !project.hidden && projectStatus(project) === "attention")
+      ?? commandPaletteProjects.find((project) => !project.hidden)
+      ?? null;
+  }, [commandPaletteProjects, projectFiltersActive, selection.kind]);
   const isSources = selection.kind === "sources";
   const isSettings = selection.kind === "settings";
   const isUsage = selection.kind === "usage";
@@ -408,14 +421,8 @@ export default function App({ repository: suppliedRepository }: AppProps) {
     async (item: RecoveryItem): Promise<boolean> => {
       if (!repository) return false;
       return runAction("resumeAgent", `resumeAgent:${item.sessionId}`, async () => {
-        if (repository.resumeAgentInTerminal) {
-          await repository.resumeAgentInTerminal(item);
-        } else {
-          const project = allProjectsRef.current.find(
-            (candidate) => candidate.id === item.projectId,
-          );
-          if (project) await repository.openTerminal(project);
-        }
+        if (!repository.resumeAgentInTerminal) throw new Error("Resume unavailable");
+        await repository.resumeAgentInTerminal(item);
       });
     },
     [repository, runAction],
@@ -622,7 +629,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
   }, [selectWorkspace]);
   const keyboardStateRef = useRef({
     commandOpen,
-    isNonProjectView: isSources || isSettings || isUsage,
+    isNonProjectView: isSources || isSettings || isUsage || isRecovery,
     selectedProjectId: dashboard.selectedProjectId,
     selectedProject: dashboard.detail?.project ?? null,
     detailVisible,
@@ -632,7 +639,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
   });
   keyboardStateRef.current = {
     commandOpen,
-    isNonProjectView: isSources || isSettings || isUsage,
+    isNonProjectView: isSources || isSettings || isUsage || isRecovery,
     selectedProjectId: dashboard.selectedProjectId,
     selectedProject: dashboard.detail?.project ?? null,
     detailVisible,
@@ -904,6 +911,9 @@ export default function App({ repository: suppliedRepository }: AppProps) {
     return <ScanProgress />;
   }
 
+  const refreshing = dashboard.refreshing ||
+    (isUsage && (usageDashboard.refreshing || accountOverview.refreshing)) ||
+    (isRecovery && (recovery.refreshing || recovery.loading));
   const noticeInShellRow =
     notices.notice !== null &&
     (notices.notice.severity === "error" || notices.notice.retried);
@@ -916,6 +926,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
       data-action-notice={noticeInShellRow}
     >
       <Toolbar
+        recovery={isRecovery}
         query={query}
         sidebarVisible={effectiveSidebarVisible}
         theme={theme}
@@ -950,7 +961,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
           (isRecovery && recovery.refreshing)
         }
       >
-        <section className="handoff-content-header">
+        <section className="handoff-content-header" data-view={selection.kind}>
           <div>
             <p className="eyebrow">
               <span className="handoff-context-label">
@@ -981,7 +992,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
             <h1 ref={workspaceHeadingRef} tabIndex={-1}>
               {title}
             </h1>
-            <p>{selectionDescription(selection, counts, t)}</p>
+            <p className={selection.kind === "all" || isRecovery ? "sr-only" : undefined}>{selectionDescription(selection, counts, t)}</p>
           </div>
           <div className="handoff-header-actions">
             {!isSources && !isSettings && (
@@ -1013,29 +1024,12 @@ export default function App({ repository: suppliedRepository }: AppProps) {
               <button
                 className="secondary-button refresh-button"
                 type="button"
-                disabled={
-                  dashboard.refreshing ||
-                  usageDashboard.refreshing ||
-                  accountOverview.refreshing
-                }
+                disabled={refreshing}
                 aria-keyshortcuts="Meta+R"
                 onClick={() => void refreshAll()}
               >
-                <RefreshCw
-                  className={
-                    dashboard.refreshing ||
-                    usageDashboard.refreshing ||
-                    accountOverview.refreshing
-                      ? "is-spinning"
-                      : ""
-                  }
-                  aria-hidden="true"
-                />
-                {dashboard.refreshing ||
-                usageDashboard.refreshing ||
-                accountOverview.refreshing
-                  ? t("app.refreshing")
-                  : t("app.refresh")}
+                <RefreshCw className={refreshing ? "is-spinning" : ""} aria-hidden="true" />
+                {refreshing ? t("app.refreshing") : t("app.refresh")}
                 <kbd>⌘R</kbd>
               </button>
             )}
@@ -1105,6 +1099,11 @@ export default function App({ repository: suppliedRepository }: AppProps) {
               onInspectProject={inspectProjectFromRecovery}
               onSetItemTriage={recovery.setItemTriage}
               onClearTriage={recovery.clearTriage}
+              onClearFilters={() => {
+                setQuery("");
+                setToolFilter("all");
+                searchRef.current?.focus();
+              }}
             />
           </Suspense>
         ) : isSources ? (
@@ -1158,7 +1157,8 @@ export default function App({ repository: suppliedRepository }: AppProps) {
         ) : (
           <>
             {selection.kind === "all" &&
-              !query &&
+              !projectFiltersActive &&
+              !detailVisible &&
               recovery.counts.preRebootPending > 0 &&
               !recovery.bannerDismissed && (
                 <section
@@ -1196,21 +1196,29 @@ export default function App({ repository: suppliedRepository }: AppProps) {
                 </section>
               )}
 
-            {selection.kind === "all" && !query && (
-              <section
-                className="handoff-summary-strip"
-                aria-label={t("app.handoffSummary")}
-              >
-                <div>
-                  <strong>{t("app.synced")}</strong>
-                  <p>
-                    {counts.attention > 0
-                      ? t("app.reviewAttention", {
-                          count: counts.attention,
-                        })
-                      : t("app.noAttention")}
-                  </p>
-                </div>
+            {priorityProject && !detailVisible && (
+              <section className="handoff-summary-strip" aria-label={t("app.handoffSummary")}>
+                <button
+                  type="button"
+                  className="priority-project"
+                  data-blocked={counts.attention > 0}
+                  aria-label={t("app.inspectPriority", { name: priorityProject.name })}
+                  onClick={() => {
+                    const index = filteredProjects.findIndex((project) => project.id === priorityProject.id);
+                    if (index < 0) return;
+                    setFocusedRowIndex(index);
+                    projectRowActions.onOpen(priorityProject.id, index);
+                  }}
+                >
+                  {counts.attention > 0 ? <CircleAlert aria-hidden="true" /> : <Clock3 aria-hidden="true" />}
+                  <span>
+                    <strong>{t(counts.attention > 0 ? "app.priorityProject" : "app.latestProject", { name: priorityProject.name })}</strong>
+                    <span>{counts.attention > 0
+                      ? priorityProject.latestSession?.summary?.blockedReason?.trim() || t("app.unknownReason")
+                      : t("app.projectLocation", { path: priorityProject.path })}</span>
+                  </span>
+                  <ArrowUpRight aria-hidden="true" />
+                </button>
                 <SummaryStat
                   label={t("app.attention")}
                   value={counts.attention}
@@ -1231,7 +1239,7 @@ export default function App({ repository: suppliedRepository }: AppProps) {
               </section>
             )}
 
-            <section className="handoff-project-section">
+            <section className="handoff-project-section" data-density={dense ? "compact" : "normal"}>
               <header>
                 <p>
                   <strong>
@@ -1246,42 +1254,70 @@ export default function App({ repository: suppliedRepository }: AppProps) {
                     </span>
                   )}
                 </p>
-                <label
-                  className="project-sort-control"
-                  title={
-                    selection.kind === "recent"
-                      ? t("app.recentSortFixed")
-                      : undefined
-                  }
-                >
-                  <span>{t("app.sortLabel")}</span>
-                  <select
-                    value={effectiveSortOrder}
-                    disabled={selection.kind === "recent"}
-                    onChange={(event) => {
-                      if (!isProjectSortOrder(event.target.value)) return;
-                      setSortOrder(event.target.value);
-                      setFocusedRowIndex(0);
+                <div className="list-controls">
+                  <button
+                    type="button"
+                    className="density-switch icon-button"
+                    aria-label={t("app.compactList")}
+                    aria-pressed={dense}
+                    title={t(dense ? "app.normalList" : "app.compactList")}
+                    onClick={() => {
+                      setDense(!dense);
+                      try {
+                        window.localStorage.setItem("debrief-project-density", dense ? "normal" : "compact");
+                      } catch {
+                        return;
+                      }
                     }}
                   >
-                    <option value="priority">
-                      {t("app.sortPriority")}
-                    </option>
-                    <option value="activity-desc">
-                      {t("app.sortActivityNewest")}
-                    </option>
-                    <option value="activity-asc">
-                      {t("app.sortActivityOldest")}
-                    </option>
-                    <option value="usage-desc">
-                      {t("app.sortUsageHighest")}
-                    </option>
-                    <option value="usage-asc">
-                      {t("app.sortUsageLowest")}
-                    </option>
-                  </select>
-                </label>
+                    {dense ? <Rows2 aria-hidden="true" /> : <Rows3 aria-hidden="true" />}
+                  </button>
+                  <label
+                    className="project-sort-control"
+                    title={
+                      selection.kind === "recent"
+                        ? t("app.recentSortFixed")
+                        : undefined
+                    }
+                  >
+                    <span>{t("app.sortLabel")}</span>
+                    <select
+                      value={effectiveSortOrder}
+                      disabled={selection.kind === "recent"}
+                      onChange={(event) => {
+                        if (!isProjectSortOrder(event.target.value)) return;
+                        setSortOrder(event.target.value);
+                        setFocusedRowIndex(0);
+                      }}
+                    >
+                      <option value="priority">
+                        {t("app.sortPriority")}
+                      </option>
+                      <option value="activity-desc">
+                        {t("app.sortActivityNewest")}
+                      </option>
+                      <option value="activity-asc">
+                        {t("app.sortActivityOldest")}
+                      </option>
+                      <option value="usage-desc">
+                        {t("app.sortUsageHighest")}
+                      </option>
+                      <option value="usage-asc">
+                        {t("app.sortUsageLowest")}
+                      </option>
+                    </select>
+                  </label>
+                </div>
               </header>
+              {filteredProjects.length > 0 && !detailVisible && (
+                <div className="project-columns" aria-hidden="true">
+                  <span>{t("app.statusColumn")}</span>
+                  <span>{t("app.projectColumn")}</span>
+                  <span>{t("app.agentColumn")}</span>
+                  <span>{t("app.nextColumn")}</span>
+                  <span>{t("app.activityColumn")}</span>
+                </div>
+              )}
 
               {projectFiltersActive && (
                 <p

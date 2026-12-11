@@ -186,7 +186,9 @@ function ProjectRowView({
         : presentedState
           ? t("project.summaryConfidenceReady")
           : t("project.summaryConfidenceUnavailable");
-  const handoff = summary?.blockedReason ?? summary?.nextSteps[0] ?? null;
+  const handoff = summary?.blocked
+    ? summary.blockedReason?.trim() || t("app.unknownReason")
+    : summary?.nextSteps[0] ?? null;
   const running = project.liveStatus !== null;
   const liveToolLabel =
     project.liveStatus && project.liveStatus.tool !== session?.tool

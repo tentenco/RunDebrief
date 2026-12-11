@@ -87,6 +87,24 @@ describe("App", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens a visible unacknowledged blocker from the overview and remembers only density", async () => {
+    const blocked = projectWithSummary(11, "api-console", {
+      blocked: true, blockedReason: "Waiting on sign-off", acknowledged: false,
+    });
+    const hidden = { ...projectWithSummary(12, "hidden-task", { blocked: true }), hidden: true };
+    const repository = new FixtureRepository([hidden, blocked]);
+    render(<App repository={repository} />);
+    const next = await screen.findByRole("button", { name: "開啟專案詳情（api-console）" });
+    expect(next).toHaveTextContent("Waiting on sign-off");
+    const density = screen.getByRole("button", { name: "精簡清單" });
+    fireEvent.click(density);
+    expect(density).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem("debrief-project-density")).toBe("compact");
+    fireEvent.click(next);
+    await waitFor(() => expect(repository.detailLoads).toContain(11));
+    expect(repository.detailLoads).not.toContain(12);
+  });
+
   it("renders the project workspace and opens the session detail panel", async () => {
     const repository = new FixtureRepository();
     render(<App repository={repository} />);
@@ -468,7 +486,7 @@ describe("App", () => {
         provenance?.querySelector("mark")?.textContent?.toLocaleLowerCase(),
       ).toBe(query.trim().toLocaleLowerCase());
       expect(
-        screen.getByRole("button", { name: /search-target/ }),
+        within(screen.getByTestId(`project-card-${target.id}`)).getByRole("button", { name: /search-target/ }),
       ).toHaveAttribute("aria-describedby", provenance?.id);
       expect(repository.snapshotLoads).toBe(initialSnapshotLoads);
       expect(repository.detailLoads).toEqual([]);
@@ -483,7 +501,7 @@ describe("App", () => {
       expect(restored).toHaveTextContent("內部專案·phase-3/app-shell");
       expect(restored?.querySelector("mark")).toBeNull();
       expect(
-        screen.getByRole("button", { name: /search-target/ }),
+        within(screen.getByTestId(`project-card-${target.id}`)).getByRole("button", { name: /search-target/ }),
       ).not.toHaveAttribute("aria-describedby");
       expect(repository.snapshotLoads).toBe(initialSnapshotLoads);
       expect(repository.detailLoads).toEqual([]);

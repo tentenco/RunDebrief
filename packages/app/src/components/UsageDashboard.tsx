@@ -41,6 +41,7 @@ interface DailyUsage {
   antigravityTokens: number;
   claudeTokens: number;
   knownTotalSessions: number;
+  observedTools: Set<AgentTool>;
 }
 
 interface UsageAggregate {
@@ -74,6 +75,10 @@ export function UsageDashboard({
     () => buildUsageView(snapshot, range, toolFilter),
     [range, snapshot, toolFilter],
   );
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const selectedDay = view.days.find((day) => day.day === selectedDate)
+    ?? view.days.find((day) => day.totalTokens === view.maximumDailyTokens)
+    ?? view.days.find((day) => day.observedTools.size > 0) ?? view.days[0];
   const retryAccounts = onRetryAccounts ?? onRetry;
   const supported = Boolean(snapshot?.supported);
   const hasMetrics =
@@ -202,12 +207,27 @@ export function UsageDashboard({
                   key={day.day}
                   day={day}
                   maximum={view.maximumDailyTokens}
+                  selected={day === selectedDay}
+                  onSelect={() => setSelectedDate(day.day)}
                   showLabel={
                     range === 7 || index % 5 === 0 || index === view.days.length - 1
                   }
                 />
               ))}
             </ol>
+            {selectedDay && (
+              <div className="usage-day-detail" role="status" aria-atomic="true">
+                <time dateTime={selectedDay.day}>{formatDayLong(selectedDay.day)}</time>
+                <strong>{selectedDay.observedTools.size ? `${formatExact(selectedDay.totalTokens)} ${t("usage.tokens")}` : t("usageDashboard.noDay")}</strong>
+                {toolFilter === "all" && (
+                  <>
+                    <span data-tool="codex">{t("common.codex")} {selectedDay.observedTools.has("codex") ? formatExact(selectedDay.codexTokens) : "—"}</span>
+                    <span data-tool="antigravity">{t("common.antigravity")} {selectedDay.observedTools.has("antigravity") ? formatExact(selectedDay.antigravityTokens) : "—"}</span>
+                    <span data-tool="claude-code">{t("common.claude")} {selectedDay.observedTools.has("claude-code") ? formatExact(selectedDay.claudeTokens) : "—"}</span>
+                  </>
+                )}
+              </div>
+            )}
           </section>
 
           <div className="usage-detail-grid">
@@ -856,23 +876,46 @@ function UsageDayBar({
   day,
   maximum,
   showLabel,
+  selected,
+  onSelect,
 }: {
+  selected: boolean;
+  onSelect(): void;
   day: DailyUsage;
   maximum: number;
   showLabel: boolean;
 }) {
   const { t } = useTranslation();
-  const label = t("usageDashboard.dayAria", {
+  const label = day.observedTools.size ? t("usageDashboard.dayAria", {
     date: formatDayLong(day.day),
     total: formatExact(day.totalTokens),
-    codex: formatExact(day.codexTokens),
-    antigravity: formatExact(day.antigravityTokens),
-    claude: formatExact(day.claudeTokens),
+    codex: day.observedTools.has("codex") ? formatExact(day.codexTokens) : "—",
+    antigravity: day.observedTools.has("antigravity") ? formatExact(day.antigravityTokens) : "—",
+    claude: day.observedTools.has("claude-code") ? formatExact(day.claudeTokens) : "—",
     sessions: formatExact(day.knownTotalSessions),
-  });
+  }) : `${formatDayLong(day.day)} · ${t("usageDashboard.noDay")}`;
   return (
-    <li className="usage-bar-column" aria-label={label} title={label}>
-      <div className="usage-bar-track" aria-hidden="true">
+    <li className="usage-bar-column">
+      <button
+        type="button"
+        aria-label={label}
+        aria-pressed={selected}
+        tabIndex={selected ? 0 : -1}
+        onClick={onSelect}
+        onKeyDown={(event) => {
+          const row = event.currentTarget.closest("li");
+          const target = event.key === "ArrowRight" ? row?.nextElementSibling
+            : event.key === "ArrowLeft" ? row?.previousElementSibling
+            : event.key === "Home" ? row?.parentElement?.firstElementChild
+            : event.key === "End" ? row?.parentElement?.lastElementChild : null;
+          if (!target) return;
+          event.preventDefault();
+          const button = target.querySelector("button");
+          button?.focus();
+          button?.click();
+        }}
+      >
+      <span className="usage-bar-track" aria-hidden="true">
         {day.codexTokens > 0 && (
           <span
             data-tool="codex"
@@ -891,10 +934,11 @@ function UsageDayBar({
             style={barHeight(day.claudeTokens, maximum)}
           />
         )}
-      </div>
+      </span>
       <span className="usage-day-label" data-visible={showLabel} aria-hidden="true">
         {formatDayShort(day.day)}
       </span>
+      </button>
     </li>
   );
 }
@@ -984,12 +1028,14 @@ function buildUsageView(
         antigravityTokens: 0,
         claudeTokens: 0,
         knownTotalSessions: 0,
+        observedTools: new Set<AgentTool>(),
       },
     ]),
   );
   for (const bucket of buckets) {
     const day = byDay.get(bucket.day);
     if (!day) continue;
+    if (bucket.knownTotalSessions > 0 || bucket.totalTokens > 0) day.observedTools.add(bucket.tool);
     day.totalTokens += bucket.totalTokens;
     day.knownTotalSessions += bucket.knownTotalSessions;
     if (bucket.tool === "codex") day.codexTokens += bucket.totalTokens;

@@ -873,6 +873,7 @@ return {
 }
 
 export class DemoRepository implements DashboardRepository {
+  private readonly bootEpoch = Math.floor(Date.now() / 1_000) - 1_140;
   private runtimeStatus: RuntimeStatus;
   private revision = 1;
   private transcriptRevisions = new Map<number, number>();
@@ -943,7 +944,7 @@ export class DemoRepository implements DashboardRepository {
       throw new Error(i18n.t("errors.demoIndexError"));
     }
     const nowEpoch = Math.floor(Date.now() / 1_000);
-    const bootEpoch = nowEpoch - 1_140; // Simulated reboot 19 minutes ago
+    const bootEpoch = this.bootEpoch;
     const bootIso = new Date(bootEpoch * 1_000).toISOString();
     const loadedAtIso = new Date(nowEpoch * 1_000).toISOString();
     if (this.mode === "empty") {

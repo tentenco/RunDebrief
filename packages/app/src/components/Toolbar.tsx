@@ -12,6 +12,7 @@ import type { ThemePreference } from "../lib/view-preferences";
 import { AppMark } from "./AppMark";
 
 interface ToolbarProps {
+  recovery?: boolean;
   query: string;
   sidebarVisible: boolean;
   theme: ThemePreference;
@@ -24,6 +25,7 @@ interface ToolbarProps {
 }
 
 export function Toolbar({
+  recovery = false,
   query,
   sidebarVisible,
   theme,
@@ -35,6 +37,7 @@ export function Toolbar({
   onToggleTheme,
 }: ToolbarProps) {
   const { t } = useTranslation();
+  const searchLabel = t(recovery ? "crashRecovery.search" : "toolbar.search");
   return (
     <header className="toolbar window-toolbar">
       <div className="toolbar-leading">
@@ -68,14 +71,14 @@ export function Toolbar({
 
       <label className="global-search">
         <Search aria-hidden="true" />
-        <span className="sr-only">{t("toolbar.search")}</span>
+        <span className="sr-only">{searchLabel}</span>
         <input
           ref={searchRef}
           type="search"
-          aria-label={t("toolbar.search")}
+          aria-label={searchLabel}
           aria-keyshortcuts="Meta+F"
           value={query}
-          placeholder={t("toolbar.searchPlaceholder")}
+          placeholder={t(recovery ? "crashRecovery.search" : "toolbar.searchPlaceholder")}
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Escape" && query) {
