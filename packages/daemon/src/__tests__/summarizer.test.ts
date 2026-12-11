@@ -48,6 +48,54 @@ describe("summary schema", () => {
 });
 
 describe("GatewaySummarizer", () => {
+  it("loads one config snapshot per invocation and reuses it for both attempts", async () => {
+    const valid = {
+      state_summary: "Recovered with one config snapshot.",
+      open_items: [],
+      next_steps: [],
+      decisions: [],
+      key_files: [],
+      blocked: false,
+      blocked_reason: null,
+    };
+    const server = await startJsonServer((requestNumber) => ({
+      body: {
+        choices: [
+          {
+            message: {
+              content: requestNumber === 1 ? "not-json" : JSON.stringify(valid),
+            },
+          },
+        ],
+      },
+    }));
+    let providerCalls = 0;
+
+    try {
+      const summarizer = new GatewaySummarizer(
+        async () => {
+          providerCalls += 1;
+          return {
+            gatewayUrl: server.url,
+            gatewayKey: "",
+            summaryModel: "fixture-model",
+          };
+        },
+        silentLogger(),
+      );
+
+      await expect(summarizer.summarize(input)).resolves.toMatchObject({
+        model: "fixture-model",
+        degraded: false,
+        attempts: 2,
+      });
+      expect(providerCalls).toBe(1);
+      expect(server.requests()).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("uses fallback immediately when the gateway URL is not configured", async () => {
     let requests = 0;
     const result = await new GatewaySummarizer(

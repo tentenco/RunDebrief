@@ -82,7 +82,7 @@ test("D-014 keeps the 944px long-usage row, menu, and editor in one stable grid"
   });
 
   await popover
-    .getByRole("button", { name: "編輯名稱與 client" })
+    .getByRole("button", { name: "編輯名稱與客戶" })
     .click();
   await expect(menu).not.toHaveAttribute("open", "");
   const editor = row.locator(".handoff-row-editor");
@@ -166,7 +166,7 @@ for (const candidate of [
     }
     const turnLog = detail.locator("details.turn-log").first();
     await expect(turnLog).toBeVisible();
-    await turnLog.locator(":scope > summary").click();
+    await expect(turnLog).toHaveAttribute("open", "");
 
     const wholeCopy = turnLog.locator(".turn-log-toolbar .turn-copy-button");
     await expect(wholeCopy).toHaveText(
@@ -180,7 +180,7 @@ for (const candidate of [
         : "複製完整對話",
     );
 
-    const promptCard = turnLog.locator(".turn-log-prompt-card").first();
+    const promptCard = turnLog.locator("li[value='23'] .turn-log-prompt-card");
     const promptCopy = promptCard.locator(".turn-copy-button");
     await promptCopy.focus();
     await page.keyboard.press("Enter");
@@ -192,7 +192,7 @@ for (const candidate of [
     await expect(promptCopy).toHaveAttribute("data-copy-state", "copied");
     await expect(promptCopy).toBeFocused();
 
-    const response = turnLog.locator(".turn-response").first();
+    const response = turnLog.locator("li[value='23'] .turn-response");
     await response.locator(":scope > summary").click();
     const responseCopy = response
       .locator(".turn-response-card .turn-copy-button")

@@ -1,4 +1,5 @@
 import type { DaemonLogger } from "./types.js";
+import { normalizeSummaryModel } from "./config.js";
 import {
   summarySchema,
   type StructuredSummary,
@@ -9,7 +10,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 export interface SummaryInput {
   projectName: string;
   projectPath: string;
-  tool: "claude-code" | "codex";
+  tool: "claude-code" | "codex" | "antigravity";
   startedAt: string | null;
   endedAt: string | null;
   gitBranch: string | null;
@@ -30,17 +31,29 @@ export interface SummarizerConfig {
   summaryModel: string;
 }
 
+export type SummarizerConfigProvider = () => Promise<SummarizerConfig>;
+
+export interface SummaryProvider {
+  summarize(input: SummaryInput): Promise<SummaryResult>;
+}
+
 export type FetchLike = typeof fetch;
 
 export class GatewaySummarizer {
   constructor(
-    private readonly config: SummarizerConfig,
+    private readonly config: SummarizerConfig | SummarizerConfigProvider,
     private readonly logger: DaemonLogger,
     private readonly fetchImpl: FetchLike = fetch,
   ) {}
 
   async summarize(input: SummaryInput): Promise<SummaryResult> {
-    if (!this.config.gatewayUrl.trim()) {
+    const suppliedConfig =
+      typeof this.config === "function" ? await this.config() : this.config;
+    const config = {
+      ...suppliedConfig,
+      summaryModel: normalizeSummaryModel(suppliedConfig.summaryModel),
+    };
+    if (!config.gatewayUrl.trim()) {
       this.logger.info(
         {
           event: "summary_gateway_skipped",
@@ -60,10 +73,10 @@ export class GatewaySummarizer {
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const summary = await this.request(input, attempt);
+        const summary = await this.request(input, attempt, config);
         return {
           summary,
-          model: this.config.summaryModel,
+          model: config.summaryModel,
           degraded: false,
           attempts: attempt,
         };
@@ -95,23 +108,24 @@ export class GatewaySummarizer {
   private async request(
     input: SummaryInput,
     attempt: number,
+    config: SummarizerConfig,
   ): Promise<StructuredSummary> {
-    if (!this.config.gatewayUrl) {
+    if (!config.gatewayUrl) {
       throw new Error("Gateway URL is not configured");
     }
 
     const response = await this.fetchImpl(
-      gatewayEndpoint(this.config.gatewayUrl),
+      gatewayEndpoint(config.gatewayUrl),
       {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          ...(this.config.gatewayKey
-            ? { authorization: `Bearer ${this.config.gatewayKey}` }
+          ...(config.gatewayKey
+            ? { authorization: `Bearer ${config.gatewayKey}` }
             : {}),
         },
         body: JSON.stringify({
-          model: this.config.summaryModel,
+          model: config.summaryModel,
           response_format: { type: "json_object" },
           messages: [
             {

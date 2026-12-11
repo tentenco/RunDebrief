@@ -5,6 +5,7 @@ import {
   ScanSearch,
   ServerCog,
 } from "lucide-react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { RuntimeStatus } from "../types";
 import { AppMark } from "./AppMark";
@@ -38,10 +39,14 @@ export function Onboarding({
           <code>~/.claude</code>
           {t("experience.descriptionBetween")}
           <code>~/.codex</code>
+          {t("experience.descriptionBeforeAntigravity")}
+          <code>~/.gemini/antigravity-cli</code>
           {t("experience.descriptionAfterCodex")}
         </p>
         <div className="privacy-callout">
-          <FolderSearch aria-hidden="true" />
+          <span className="experience-callout-icon" aria-hidden="true">
+            <FolderSearch />
+          </span>
           <div>
             <strong>{t("experience.localTitle")}</strong>
             <span>{t("experience.localDescription")}</span>
@@ -133,7 +138,9 @@ export function RuntimeSetup({
       className={`runtime-setup${compact ? " runtime-setup-compact" : ""}`}
       aria-labelledby={compact ? "runtime-status-title" : "setup-title"}
     >
-      <ServerCog aria-hidden="true" />
+      <span className="experience-callout-icon" aria-hidden="true">
+        <ServerCog />
+      </span>
       <div className="runtime-setup-content">
         <h2 id={compact ? "runtime-status-title" : "setup-title"}>{title}</h2>
         <p>{description}</p>
@@ -199,7 +206,7 @@ export function RuntimeSetup({
   );
 }
 
-type Translate = ReturnType<typeof useTranslation>["t"];
+type Translate = TFunction<"translation">;
 
 function runtimeTitle(status: RuntimeStatus | null, t: Translate): string {
   if (!status) return t("runtime.checkingTitle");

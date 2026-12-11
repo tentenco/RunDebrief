@@ -38,7 +38,7 @@ export interface LiveProject {
   projectId: number;
   projectPath: string;
   pid: number | null;
-  tool: "claude-code" | "codex";
+  tool: "claude-code" | "codex" | "antigravity";
   tmuxTarget: string | null;
 }
 

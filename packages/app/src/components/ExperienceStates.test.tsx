@@ -53,6 +53,7 @@ describe("first-run and empty states", () => {
 
     expect(screen.getByText(/~\/.claude/)).toBeInTheDocument();
     expect(screen.getByText(/~\/.codex/)).toBeInTheDocument();
+    expect(screen.getByText(/~\/.gemini\/antigravity-cli/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /讀取本機索引/ }));
     expect(onStart).toHaveBeenCalledOnce();
   });

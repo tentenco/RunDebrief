@@ -121,6 +121,47 @@ describe("DetailInspector", () => {
       expect(window.localStorage.getItem(DETAIL_WIDTH_KEY)).toBe("348"),
     );
   });
+
+  it("preserves preferred width across temporary viewport shrinking and stops drag on window blur", async () => {
+    render(
+      <DetailInspector sidebarVisible>
+        <p>Inspector content</p>
+      </DetailInspector>,
+    );
+    const separator = screen.getByRole("separator", {
+      name: "調整詳情面板寬度",
+    });
+
+    // Resize wider to 600px at 1280px viewport
+    fireEvent(separator, pointerEvent("pointerdown", 700));
+    fireEvent(window, pointerEvent("pointermove", 508));
+    expect(separator).toHaveAttribute("aria-valuenow", "600");
+    // Blur window mid-drag -> must clean up drag state instead of getting stuck
+    fireEvent(window, new Event("blur"));
+    await waitFor(() =>
+      expect(document.body).not.toHaveClass("is-resizing-detail"),
+    );
+    expect(window.localStorage.getItem(DETAIL_WIDTH_KEY)).toBe("600");
+
+    // Temporarily shrink viewport to 900px -> clamped for render, preferred stays 600
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 900,
+    });
+    fireEvent(window, new Event("resize"));
+    expect(separator).toHaveAttribute("aria-valuenow", "348");
+    expect(window.localStorage.getItem(DETAIL_WIDTH_KEY)).toBe("600");
+
+    // Widen back to 1280px -> restores user's preferred 600px width
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 1_280,
+    });
+    fireEvent(window, new Event("resize"));
+    expect(separator).toHaveAttribute("aria-valuenow", "600");
+  });
 });
 
 function pointerEvent(type: string, clientX: number): Event {

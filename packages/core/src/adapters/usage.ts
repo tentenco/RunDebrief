@@ -1,8 +1,5 @@
 import type { TokenUsage } from "../types.js";
-
-interface JsonObject {
-  [key: string]: unknown;
-}
+import { isObject } from "./shared.js";
 
 const MAX_PROVIDER_IDENTIFIER_LENGTH = 512;
 
@@ -124,8 +121,4 @@ function safeTokenSum(values: Array<number | null>): number | null {
     if (!Number.isSafeInteger(total)) return null;
   }
   return total;
-}
-
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

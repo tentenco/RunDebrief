@@ -377,6 +377,132 @@ describe("session usage persistence", () => {
     });
     db.close();
   });
+
+  it("ingests Claude Code subagent usage under the parent session without polluting sessions, preserves parent model, and backfills non-leading sessions with zero phantom writes", async () => {
+    const root = await temporaryDirectory("debrief-claude-subagents-");
+    const projectPath = path.join(root, "project");
+    const claudeRoot = path.join(root, "claude");
+    const sourceDirectory = path.join(
+      claudeRoot,
+      projectPath.replaceAll(path.sep, "-"),
+    );
+    const parentPath = path.join(sourceDirectory, "parent-session.jsonl");
+    const newerPath = path.join(sourceDirectory, "newer-session.jsonl");
+    const subagentsDir = path.join(sourceDirectory, "parent-session", "subagents");
+    await fs.mkdir(projectPath);
+    await fs.mkdir(subagentsDir, { recursive: true });
+
+    await fs.writeFile(
+      parentPath,
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-08T10:00:00.000Z",
+        message: {
+          id: "msg_parent_1",
+          model: "claude-opus-5-5",
+          role: "assistant",
+          content: [{ type: "text", text: "Parent turn." }],
+          usage: {
+            input_tokens: 100,
+            cache_creation_input_tokens: 200,
+            cache_read_input_tokens: 700,
+            output_tokens: 50,
+          },
+        },
+      })}\n`,
+    );
+
+    const db = openDatabase(path.join(root, "debrief.db"));
+    const scanner = scannerForClaude(db, claudeRoot);
+
+    // First scan indexes parent-session before subagents exist.
+    await scanner.scan();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 1 });
+    expect(readUsage(db)).toMatchObject({
+      model: "claude-opus-5-5",
+      total_tokens: 1_050,
+    });
+
+    // Now add subagent transcripts under the older parent session AND a strictly newer main session leading the project.
+    const subagentPath = path.join(subagentsDir, "agent-a1.jsonl");
+    await fs.writeFile(
+      subagentPath,
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-08T10:01:00.000Z",
+        message: {
+          id: "msg_sub_1",
+          model: "claude-sonnet-5-5",
+          role: "assistant",
+          content: [{ type: "text", text: "Subagent turn." }],
+          usage: {
+            input_tokens: 50,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 850,
+            output_tokens: 100,
+          },
+        },
+      })}\n`,
+    );
+    await fs.writeFile(
+      newerPath,
+      `${JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-09T10:00:00.000Z",
+        message: {
+          id: "msg_newer_1",
+          model: "claude-opus-5-5",
+          role: "assistant",
+          content: [{ type: "text", text: "Newer turn." }],
+          usage: {
+            input_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 40,
+            output_tokens: 10,
+          },
+        },
+      })}\n`,
+    );
+    const olderTime = new Date("2026-12-08T10:01:00.000Z");
+    const newerTime = new Date("2026-12-09T10:00:00.000Z");
+    await fs.utimes(parentPath, olderTime, olderTime);
+    await fs.utimes(subagentPath, olderTime, olderTime);
+    await fs.utimes(newerPath, newerTime, newerTime);
+
+    await scanner.scan();
+
+    // Subagent file must NOT create a separate row in sessions (only 2 main sessions).
+    expect(db.prepare("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 2 });
+    const parentId = (
+      db
+        .prepare("SELECT id FROM sessions WHERE source_path = ?")
+        .get(parentPath) as { id: number }
+    ).id;
+    const parentUsage = db
+      .prepare("SELECT model, total_tokens, input_tokens, output_tokens FROM session_usage WHERE session_id = ?")
+      .get(parentId);
+    expect(parentUsage).toEqual({
+      model: "claude-opus-5-5",
+      total_tokens: 2_150,
+      input_tokens: 2_000,
+      output_tokens: 150,
+    });
+    const perModelEvents = db
+      .prepare(
+        "SELECT model, SUM(total_tokens) AS total FROM session_usage_events WHERE session_id = ? GROUP BY model ORDER BY model",
+      )
+      .all(parentId);
+    expect(perModelEvents).toEqual([
+      { model: "claude-opus-5-5", total: 1_050 },
+      { model: "claude-sonnet-5-5", total: 1_100 },
+    ]);
+
+    // Steady-state re-scan must produce zero phantom DB writes.
+    const dvBefore = db.pragma("data_version", { simple: true });
+    await scanner.scan();
+    expect(db.pragma("data_version", { simple: true })).toBe(dvBefore);
+    db.close();
+  });
 });
 
 async function claudeFixtureWorkspace(): Promise<{

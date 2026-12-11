@@ -57,6 +57,7 @@ test("D-013 preserves known, partial, live, missing, zero, and large usage", asy
   const detail = page.getByRole("dialog", {
     name: "codex-live session details",
   });
+  await detail.locator(".inspector-context > summary").click();
   const usageStrip = detail.locator(".inspector-usage");
   await expect(usageStrip).toContainText("Latest model");
   await expect(usageStrip).toContainText("So far");
@@ -116,6 +117,7 @@ for (const locale of ["zh-Hant", "en"] as const) {
           ? "codex-live session details"
           : "codex-live session 詳情";
       const detail = page.getByRole("dialog", { name: dialogName });
+      await detail.locator(".inspector-context > summary").click();
       await detail.locator(".inspector-usage").scrollIntoViewIfNeeded();
       const sidebarName = locale === "en" ? "Project navigation" : "專案導覽";
       await expect(
@@ -150,6 +152,7 @@ for (const locale of ["zh-Hant", "en"] as const) {
         ),
         animations: "disabled",
       });
+      await detail.locator(".session-context > summary").first().click();
       const recentUsage = detail.locator(".agent-usage-recent").first();
       await recentUsage.scrollIntoViewIfNeeded();
       await expect(recentUsage).toBeVisible();

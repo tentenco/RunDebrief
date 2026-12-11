@@ -43,57 +43,103 @@ export function isProjectSortOrder(value: string): value is ProjectSortOrder {
   return PROJECT_SORT_ORDERS.includes(value as ProjectSortOrder);
 }
 
+interface SortEntry {
+  project: Project;
+  statusRank: number;
+  pinned: boolean;
+  activityMs: number | null;
+  usageTokens: number | null;
+  name: string;
+  id: number;
+}
+
 export function sortProjects(
   projects: readonly Project[],
   order: ProjectSortOrder = "priority",
   now = new Date(),
 ): Project[] {
-  return [...projects].sort((a, b) => compareProjects(a, b, order, now));
+  if (projects.length <= 1) return [...projects];
+
+  const needUsage = order === "usage-desc" || order === "usage-asc";
+  const nowMs = now.getTime();
+  const decorated: SortEntry[] = new Array(projects.length);
+
+  for (let i = 0; i < projects.length; i += 1) {
+    const project = projects[i]!;
+    const activityMs = activityTime(project);
+    let status: ProjectStatus;
+    if (
+      project.latestSession?.summary?.blocked &&
+      !project.latestSession.summary.acknowledged
+    ) {
+      status = "attention";
+    } else if (project.liveStatus) {
+      status = "running";
+    } else if (activityMs !== null && nowMs - activityMs > STALE_AFTER_MS) {
+      status = "stale";
+    } else {
+      status = "idle";
+    }
+    decorated[i] = {
+      project,
+      statusRank: STATUS_RANK[status],
+      pinned: project.pinned,
+      activityMs,
+      usageTokens: needUsage ? tokenUsage(project) : null,
+      name: project.name,
+      id: project.id,
+    };
+  }
+
+  decorated.sort((a, b) => compareEntries(a, b, order));
+
+  const sorted: Project[] = new Array(decorated.length);
+  for (let i = 0; i < decorated.length; i += 1) {
+    sorted[i] = decorated[i]!.project;
+  }
+  return sorted;
 }
 
-function compareProjects(
-  a: Project,
-  b: Project,
+function compareEntries(
+  a: SortEntry,
+  b: SortEntry,
   order: ProjectSortOrder,
-  now: Date,
 ): number {
   if (order === "activity-desc" || order === "activity-asc") {
     const activityDelta = compareOptionalNumber(
-      activityTime(a),
-      activityTime(b),
+      a.activityMs,
+      b.activityMs,
       order === "activity-desc" ? "desc" : "asc",
     );
     if (activityDelta !== 0) return activityDelta;
-    return comparePriority(a, b, now, false);
+    return compareEntryPriority(a, b, false);
   }
 
   if (order === "usage-desc" || order === "usage-asc") {
     const usageDelta = compareOptionalNumber(
-      tokenUsage(a),
-      tokenUsage(b),
+      a.usageTokens,
+      b.usageTokens,
       order === "usage-desc" ? "desc" : "asc",
     );
     if (usageDelta !== 0) return usageDelta;
   }
 
-  return comparePriority(a, b, now, true);
+  return compareEntryPriority(a, b, true);
 }
 
-function comparePriority(
-  a: Project,
-  b: Project,
-  now: Date,
+function compareEntryPriority(
+  a: SortEntry,
+  b: SortEntry,
   includeActivity: boolean,
 ): number {
-  const statusDelta =
-    STATUS_RANK[projectStatus(a, now)] - STATUS_RANK[projectStatus(b, now)];
+  const statusDelta = a.statusRank - b.statusRank;
   if (statusDelta !== 0) return statusDelta;
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
 
   if (includeActivity) {
     const activityDelta = compareOptionalNumber(
-      activityTime(a),
-      activityTime(b),
+      a.activityMs,
+      b.activityMs,
       "desc",
     );
     if (activityDelta !== 0) return activityDelta;

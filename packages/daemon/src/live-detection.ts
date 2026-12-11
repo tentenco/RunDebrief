@@ -10,15 +10,28 @@ import type {
 import { systemClock } from "./types.js";
 import { systemCommandRunner } from "./command-runner.js";
 
+const LSOF_PID_BATCH_SIZE = 64;
+
 interface ProjectRow {
   id: number;
   path: string;
 }
 
+interface ResolvedProjectRow extends ProjectRow {
+  resolvedPath: string;
+}
+
+interface StoredLiveStatusRow {
+  project_id: number;
+  pid: number | null;
+  tool: string | null;
+  tmux_target: string | null;
+}
+
 interface TmuxPane {
   cwd: string;
   target: string;
-  tool: "claude-code" | "codex" | null;
+  tool: "claude-code" | "codex" | "antigravity" | null;
 }
 
 export class LiveProcessDetector implements LiveStatusProvider {
@@ -32,13 +45,24 @@ export class LiveProcessDetector implements LiveStatusProvider {
   ) {}
 
   async poll(): Promise<LiveProject[]> {
-    const projects = this.db
-      .prepare("SELECT id, path FROM projects ORDER BY length(path) DESC")
-      .all() as ProjectRow[];
+    const projects = (
+      this.db
+        .prepare("SELECT id, path FROM projects ORDER BY length(path) DESC")
+        .all() as ProjectRow[]
+    ).map((project) => ({
+      ...project,
+      resolvedPath: path.resolve(project.path),
+    }));
     const live = new Map<number, LiveProject>();
 
-    for (const process of await this.agentProcesses()) {
-      const cwd = await this.processCwd(process.pid);
+    const processes = await this.agentProcesses();
+    const cwds =
+      processes.length > 0
+        ? await this.processCwds(processes.map((proc) => proc.pid))
+        : new Map<number, string>();
+
+    for (const process of processes) {
+      const cwd = cwds.get(process.pid);
       if (!cwd) continue;
       const project = matchProject(cwd, projects);
       if (!project) continue;
@@ -69,24 +93,38 @@ export class LiveProcessDetector implements LiveStatusProvider {
     }
 
     const values = [...live.values()];
-    const persist = this.db.transaction(() => {
-      this.db.prepare("DELETE FROM live_status").run();
-      const insert = this.db.prepare(
-        `INSERT INTO live_status (
-           project_id, pid, tool, tmux_target, detected_at
-         ) VALUES (?, ?, ?, ?, ?)`,
-      );
-      for (const status of values) {
-        insert.run(
-          status.projectId,
-          status.pid,
-          status.tool,
-          status.tmuxTarget,
-          this.clock.now().toISOString(),
+    const sortedValues = [...values].sort(
+      (left, right) => left.projectId - right.projectId,
+    );
+    const existingRows = this.db
+      .prepare(
+        `SELECT project_id, pid, tool, tmux_target
+         FROM live_status
+         ORDER BY project_id ASC`,
+      )
+      .all() as StoredLiveStatusRow[];
+
+    if (!sameLiveStatus(existingRows, sortedValues)) {
+      const detectedAt = this.clock.now().toISOString();
+      const persist = this.db.transaction(() => {
+        this.db.prepare("DELETE FROM live_status").run();
+        const insert = this.db.prepare(
+          `INSERT INTO live_status (
+             project_id, pid, tool, tmux_target, detected_at
+           ) VALUES (?, ?, ?, ?, ?)`,
         );
-      }
-    });
-    persist();
+        for (const status of sortedValues) {
+          insert.run(
+            status.projectId,
+            status.pid,
+            status.tool,
+            status.tmuxTarget,
+            detectedAt,
+          );
+        }
+      });
+      persist();
+    }
 
     this.liveProjectIds.clear();
     for (const status of values) this.liveProjectIds.add(status.projectId);
@@ -102,7 +140,7 @@ export class LiveProcessDetector implements LiveStatusProvider {
   }
 
   private async agentProcesses(): Promise<
-    Array<{ pid: number; tool: "claude-code" | "codex" }>
+    Array<{ pid: number; tool: "claude-code" | "codex" | "antigravity" }>
   > {
     try {
       const result = await this.runner.run(
@@ -112,7 +150,7 @@ export class LiveProcessDetector implements LiveStatusProvider {
       );
       const processes: Array<{
         pid: number;
-        tool: "claude-code" | "codex";
+        tool: "claude-code" | "codex" | "antigravity";
       }> = [];
       for (const line of result.stdout.split("\n")) {
         const match = /^\s*(\d+)\s+(.+)$/.exec(line);
@@ -134,30 +172,42 @@ export class LiveProcessDetector implements LiveStatusProvider {
     }
   }
 
-  private async processCwd(pid: number): Promise<string | null> {
-    try {
-      const result = await this.runner.run(
-        "lsof",
-        ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
-        { timeout: 10_000, maxBuffer: 256 * 1024 },
-      );
-      const cwd = result.stdout
-        .split("\n")
-        .find((line) => line.startsWith("n"))
-        ?.slice(1)
-        .trim();
-      return cwd || null;
-    } catch (error) {
-      this.logger.debug(
-        {
-          event: "process_cwd_unavailable",
-          pid,
-          reason: error instanceof Error ? error.message : String(error),
-        },
-        "Could not resolve process cwd",
-      );
-      return null;
+  private async processCwds(pids: readonly number[]): Promise<Map<number, string>> {
+    const cwds = new Map<number, string>();
+    const uniquePids = [...new Set(pids)];
+
+    for (let offset = 0; offset < uniquePids.length; offset += LSOF_PID_BATCH_SIZE) {
+      const batch = uniquePids.slice(offset, offset + LSOF_PID_BATCH_SIZE);
+      try {
+        const result = await this.runner.run(
+          "lsof",
+          ["-a", "-p", batch.join(","), "-d", "cwd", "-Fn"],
+          { timeout: 10_000, maxBuffer: 1024 * 1024 },
+        );
+        parseLsofCwdOutput(result.stdout, cwds);
+      } catch (error) {
+        const partialStdout =
+          typeof error === "object" &&
+          error !== null &&
+          "stdout" in error &&
+          typeof error.stdout === "string"
+            ? error.stdout
+            : "";
+        if (partialStdout) {
+          parseLsofCwdOutput(partialStdout, cwds);
+        }
+        this.logger.debug(
+          {
+            event: "process_cwd_unavailable",
+            pids: batch,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+          "Could not resolve process cwd",
+        );
+      }
     }
+
+    return cwds;
   }
 
   private async tmuxPanes(): Promise<TmuxPane[]> {
@@ -197,20 +247,58 @@ export class LiveProcessDetector implements LiveStatusProvider {
   }
 }
 
-function detectTool(command: string): "claude-code" | "codex" | null {
+function parseLsofCwdOutput(stdout: string, cwds: Map<number, string>): void {
+  let currentPid: number | null = null;
+  for (const line of stdout.split("\n")) {
+    if (line.startsWith("p")) {
+      const parsed = Number(line.slice(1).trim());
+      currentPid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+    } else if (line.startsWith("n") && currentPid !== null) {
+      const cwd = line.slice(1).trim();
+      if (cwd && !cwds.has(currentPid)) {
+        cwds.set(currentPid, cwd);
+      }
+    }
+  }
+}
+
+function sameLiveStatus(
+  existing: readonly StoredLiveStatusRow[],
+  next: readonly LiveProject[],
+): boolean {
+  if (existing.length !== next.length) return false;
+  for (let index = 0; index < existing.length; index += 1) {
+    const prev = existing[index]!;
+    const curr = next[index]!;
+    if (
+      prev.project_id !== curr.projectId ||
+      prev.pid !== curr.pid ||
+      prev.tool !== curr.tool ||
+      prev.tmux_target !== curr.tmuxTarget
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function detectTool(command: string): "claude-code" | "codex" | "antigravity" | null {
   const normalized = command.toLowerCase();
+  if (/(^|[\/\s])(?:agy|antigravity)(?:\s|$)/.test(normalized)) return "antigravity";
   if (/(^|[\/\s])claude(?:\s|$)/.test(normalized)) return "claude-code";
   if (/(^|[\/\s])codex(?:\s|$)/.test(normalized)) return "codex";
   return null;
 }
 
-function matchProject(cwd: string, projects: ProjectRow[]): ProjectRow | null {
+function matchProject(
+  cwd: string,
+  projects: readonly ResolvedProjectRow[],
+): ResolvedProjectRow | null {
   const resolvedCwd = path.resolve(cwd);
   for (const project of projects) {
-    const resolvedProject = path.resolve(project.path);
     if (
-      resolvedCwd === resolvedProject ||
-      resolvedCwd.startsWith(`${resolvedProject}${path.sep}`)
+      resolvedCwd === project.resolvedPath ||
+      resolvedCwd.startsWith(`${project.resolvedPath}${path.sep}`)
     ) {
       return project;
     }

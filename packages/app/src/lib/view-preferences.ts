@@ -9,6 +9,7 @@ export const THEME_PREFERENCE_KEY = "debrief-theme";
 export const PROJECT_SORT_KEY = "debrief-project-sort";
 
 export type ThemePreference = "light" | "dark";
+export type ThemeMode = "system" | ThemePreference;
 
 export const DETAIL_WIDTH_MIN = 320;
 export const DETAIL_WIDTH_DEFAULT = 408;
@@ -58,6 +59,28 @@ export function hasStoredThemePreference(storage: Storage): boolean {
     return stored === "light" || stored === "dark";
   } catch {
     return false;
+  }
+}
+
+export function readThemeMode(storage: Storage): ThemeMode {
+  try {
+    const stored = storage.getItem(THEME_PREFERENCE_KEY);
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // Fall through to system appearance.
+  }
+  return "system";
+}
+
+export function writeThemeMode(storage: Storage, mode: ThemeMode): void {
+  try {
+    if (mode === "system") {
+      storage.removeItem(THEME_PREFERENCE_KEY);
+    } else {
+      storage.setItem(THEME_PREFERENCE_KEY, mode);
+    }
+  } catch {
+    // View preferences are best-effort and never block the app shell.
   }
 }
 

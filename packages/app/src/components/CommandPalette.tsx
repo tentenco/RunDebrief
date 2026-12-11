@@ -1,18 +1,28 @@
 import {
   Activity,
   Archive,
+  BarChart3,
   CircleAlert,
   Clock3,
   Database,
   LayoutDashboard,
+  LifeBuoy,
   Pin,
   Search,
   Settings,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { currentLocale } from "../i18n";
+import {
+  collectProjectMatches,
+  highlightOccurrences,
+  tokenizeSearchQuery,
+  type ProjectFieldMatch,
+  type ProjectMatchField,
+} from "../lib/project-search";
 import type { Project, SidebarSelection } from "../types";
 
 interface CommandPaletteProps {
@@ -37,6 +47,7 @@ interface ProjectCommand {
   label: string;
   detail: string;
   project: Project;
+  matches: ProjectFieldMatch[];
 }
 
 type PaletteCommand = PageCommand | ProjectCommand;
@@ -58,7 +69,9 @@ export function CommandPalette({
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const keyboardNavRef = useRef(false);
   const listboxId = useId();
+  const previewId = useId();
   const normalizedQuery = query
     .trim()
     .toLocaleLowerCase(currentLocale());
@@ -71,6 +84,14 @@ export function CommandPalette({
         detail: t("command.pages.overviewDetail"),
         icon: LayoutDashboard,
         selection: { kind: "all" },
+      },
+      {
+        kind: "page",
+        id: "usage",
+        label: t("command.pages.usage"),
+        detail: t("command.pages.usageDetail"),
+        icon: BarChart3,
+        selection: { kind: "usage" },
       },
       {
         kind: "page",
@@ -87,6 +108,14 @@ export function CommandPalette({
         detail: t("command.pages.runningDetail"),
         icon: Activity,
         selection: { kind: "running" },
+      },
+      {
+        kind: "page",
+        id: "recovery",
+        label: t("command.pages.recovery"),
+        detail: t("command.pages.recoveryDetail"),
+        icon: LifeBuoy,
+        selection: { kind: "recovery" },
       },
       {
         kind: "page",
@@ -131,47 +160,84 @@ export function CommandPalette({
     ],
     [t],
   );
+  const internalLabel = t("common.internal");
   const commands = useMemo<PaletteCommand[]>(() => {
-    const pages = pageCommands.filter((command) =>
-      [command.label, command.detail]
-        .join(" ")
-        .toLocaleLowerCase(currentLocale())
-        .includes(normalizedQuery),
+    // Pages follow the same any-order token rule as projects, so a two-token
+    // query keeps finding a page.
+    const queryTokens = tokenizeSearchQuery(query, currentLocale());
+    const matchesIn = (value: string) => {
+      const haystack = value.toLocaleLowerCase(currentLocale());
+      return queryTokens.every((token) => haystack.includes(token));
+    };
+    // A page whose label matches is a navigation intent and stays first. A page
+    // that matches only in its description is weaker evidence than a real
+    // content hit, so it ranks after the project matches.
+    const labelPages = pageCommands.filter((command) =>
+      matchesIn(command.label),
     );
-    const projectCommands = projects
-      .filter((project) => {
-        if (!normalizedQuery) return !project.hidden;
-        return [
-          project.name,
-          project.path,
-          project.client ?? t("common.internal"),
-          project.latestSession?.gitBranch ?? "",
-        ]
-          .join(" ")
-          .toLocaleLowerCase(currentLocale())
-          .includes(normalizedQuery);
-      })
-      .slice(0, normalizedQuery ? 8 : 5)
-      .map(
-        (project): ProjectCommand => ({
-          kind: "project",
-          id: String(project.id),
-          label: project.name,
-          detail: t("command.projectDetail", {
-            client: project.client ?? t("common.internal"),
-            tool: project.latestSession?.tool ?? t("common.noSession"),
-          }),
-          project,
-        }),
+    const detailPages = pageCommands.filter(
+      (command) => !matchesIn(command.label) && matchesIn(command.detail),
+    );
+    const pages = [...labelPages, ...detailPages];
+
+    if (!normalizedQuery) {
+      const recent = projects
+        .filter((project) => !project.hidden)
+        .slice(0, 5)
+        .map((project) => projectCommand(project, []));
+      return [...pages, ...recent];
+    }
+
+    // Match the whole in-memory overview corpus, not just the row labels, so a
+    // decision or blocker phrase is findable. Empty-query behavior is unchanged.
+    const matched: ProjectCommand[] = [];
+    for (const project of projects) {
+      const matches = collectProjectMatches(
+        project,
+        query,
+        currentLocale(),
+        internalLabel,
       );
-    return [...pages, ...projectCommands];
-  }, [normalizedQuery, pageCommands, projects, t]);
+      if (!matches.length) continue;
+      matched.push(projectCommand(project, matches));
+      if (matched.length >= 20) break;
+    }
+    return [...labelPages, ...matched, ...detailPages];
+
+    function projectCommand(
+      project: Project,
+      matches: ProjectFieldMatch[],
+    ): ProjectCommand {
+      return {
+        kind: "project",
+        id: String(project.id),
+        label: project.name,
+        detail: t("command.projectDetail", {
+          client: project.client ?? internalLabel,
+          tool: project.latestSession?.tool ?? t("common.noSession"),
+        }),
+        project,
+        matches,
+      };
+    }
+  }, [internalLabel, normalizedQuery, pageCommands, projects, query, t]);
 
   useEffect(() => {
     setActiveIndex((current) =>
       Math.max(0, Math.min(current, commands.length - 1)),
     );
   }, [commands.length]);
+
+  useEffect(() => {
+    if (!keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    const active = commands[activeIndex];
+    if (!active) return;
+    const element = document.getElementById(
+      `command-${active.kind}-${active.id}`,
+    );
+    element?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, commands]);
 
   const run = (command: PaletteCommand | undefined) => {
     if (!command) return;
@@ -244,7 +310,7 @@ export function CommandPalette({
             autoFocus
             role="combobox"
             aria-label={t("command.search")}
-            aria-expanded="true"
+            aria-expanded={commands.length > 0}
             aria-controls={listboxId}
             aria-activedescendant={
               commands[activeIndex]
@@ -266,6 +332,7 @@ export function CommandPalette({
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 event.preventDefault();
                 if (!commands.length) return;
+                keyboardNavRef.current = true;
                 const direction = event.key === "ArrowDown" ? 1 : -1;
                 setActiveIndex(
                   (current) =>
@@ -276,6 +343,8 @@ export function CommandPalette({
               }
               if (event.key === "Home" || event.key === "End") {
                 event.preventDefault();
+                if (!commands.length) return;
+                keyboardNavRef.current = true;
                 setActiveIndex(event.key === "Home" ? 0 : commands.length - 1);
                 return;
               }
@@ -288,7 +357,13 @@ export function CommandPalette({
           <kbd>ESC</kbd>
         </label>
 
-        <div className="command-results" id={listboxId} role="listbox">
+        <div className="command-body">
+        <div
+          className="command-results"
+          id={listboxId}
+          role={commands.length ? "listbox" : undefined}
+          aria-label={commands.length ? t("command.resultsLabel") : undefined}
+        >
           {commands.map((command, index) => {
             const Icon = command.kind === "page" ? command.icon : null;
             return (
@@ -298,8 +373,14 @@ export function CommandPalette({
                 type="button"
                 role="option"
                 aria-selected={index === activeIndex}
+                aria-describedby={
+                  index === activeIndex ? previewId : undefined
+                }
                 data-active={index === activeIndex}
-                onMouseMove={() => setActiveIndex(index)}
+                onMouseEnter={() => {
+                  keyboardNavRef.current = false;
+                  setActiveIndex(index);
+                }}
                 onClick={() => run(command)}
               >
                 <span className="command-result-icon" aria-hidden="true">
@@ -312,14 +393,51 @@ export function CommandPalette({
                 <span>
                   <strong>{command.label}</strong>
                   <small>{command.detail}</small>
+                  {command.kind === "project" && command.matches[0] ? (
+                    <small className="command-result-snippet">
+                      <span className="command-result-field">
+                        {matchFieldLabel(command.matches[0].field, t)}
+                      </span>
+                      <span>
+                        {command.matches[0].match.segments ? (
+                          command.matches[0].match.segments.map(
+                            (segment, segmentIndex) =>
+                              segment.matched ? (
+                                <mark key={segmentIndex}>{segment.text}</mark>
+                              ) : (
+                                <span key={segmentIndex}>{segment.text}</span>
+                              ),
+                          )
+                        ) : (
+                          <>
+                            {command.matches[0].match.before}
+                            <mark>{command.matches[0].match.matched}</mark>
+                            {command.matches[0].match.after}
+                          </>
+                        )}
+                      </span>
+                    </small>
+                  ) : null}
                 </span>
                 <kbd>↩</kbd>
               </button>
             );
           })}
           {commands.length === 0 && (
-            <p className="command-empty">{t("command.empty")}</p>
+            <p className="command-empty" role="status">
+              {normalizedQuery
+                ? t("command.emptyScoped", { query: query.trim() })
+                : t("command.empty")}
+            </p>
           )}
+        </div>
+
+        <CommandPreview
+          command={commands[activeIndex]}
+          query={query}
+          hasQuery={Boolean(normalizedQuery)}
+          previewId={previewId}
+        />
         </div>
 
         <footer className="command-footer">
@@ -332,8 +450,141 @@ export function CommandPalette({
           <span>
             <kbd>ESC</kbd> {t("command.close")}
           </span>
+          <span className="command-coverage">{t("command.coverage")}</span>
         </footer>
       </section>
     </div>
   );
+}
+
+interface CommandPreviewProps {
+  command: PaletteCommand | undefined;
+  query: string;
+  hasQuery: boolean;
+  previewId: string;
+}
+
+/**
+ * Renders the block that contains the match so a result can be recognised
+ * without navigating. Presentation only — it performs no read and never
+ * changes selection.
+ */
+function CommandPreview({
+  command,
+  query,
+  hasQuery,
+  previewId,
+}: CommandPreviewProps) {
+  const { t } = useTranslation();
+
+  if (!command || command.kind !== "project" || !command.matches.length) {
+    return (
+      <aside className="command-preview" id={previewId}>
+        <p className="command-preview-hint">
+          {hasQuery ? t("command.previewEmpty") : t("command.previewHint")}
+        </p>
+      </aside>
+    );
+  }
+
+  const primary = command.matches[0]!;
+  const others = command.matches.slice(1);
+  const session = command.project.latestSession;
+  const meta = [
+    command.project.path,
+    session?.tool ?? t("common.noSession"),
+    session?.gitBranch,
+  ].filter((value): value is string => Boolean(value));
+
+  return (
+    <aside className="command-preview" id={previewId}>
+      <header className="command-preview-header">
+        <strong>{command.project.name}</strong>
+        <small>{meta.join(" · ")}</small>
+      </header>
+
+      <p className="command-preview-field">
+        {t("command.matchedIn", {
+          field: matchFieldLabel(primary.field, t),
+        })}
+      </p>
+
+      <div className="command-preview-block">
+        {highlightOccurrences(primary.value, query, currentLocale()).map(
+          (segment, index) =>
+            segment.matched ? (
+              <mark key={index}>{segment.text}</mark>
+            ) : (
+              <span key={index}>{segment.text}</span>
+            ),
+        )}
+      </div>
+
+      {others.length > 0 && (
+        <footer className="command-preview-more">
+          <p>{t("command.otherMatches", { count: others.length })}</p>
+          <ul>
+            {others.map((entry, index) => (
+              <li key={`${entry.field}-${index}`}>
+                <span className="command-result-field">
+                  {matchFieldLabel(entry.field, t)}
+                </span>
+                <span>
+                  {entry.match.segments ? (
+                    entry.match.segments.map((segment, segmentIndex) =>
+                      segment.matched ? (
+                        <mark key={segmentIndex}>{segment.text}</mark>
+                      ) : (
+                        <span key={segmentIndex}>{segment.text}</span>
+                      ),
+                    )
+                  ) : (
+                    <>
+                      {entry.match.before}
+                      <mark>{entry.match.matched}</mark>
+                      {entry.match.after}
+                    </>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </footer>
+      )}
+    </aside>
+  );
+}
+
+function matchFieldLabel(
+  field: ProjectMatchField,
+  t: TFunction<"translation">,
+): string {
+  switch (field) {
+    case "name":
+      return t("project.searchMatch.name");
+    case "folder":
+      return t("project.searchMatch.folder");
+    case "path":
+      return t("project.searchMatch.path");
+    case "client":
+      return t("project.searchMatch.client");
+    case "tool":
+      return t("project.searchMatch.tool");
+    case "branch":
+      return t("project.searchMatch.branch");
+    case "state":
+      return t("project.searchMatch.state");
+    case "open-item":
+      return t("project.searchMatch.openItem");
+    case "next-step":
+      return t("project.searchMatch.nextStep");
+    case "decision":
+      return t("project.searchMatch.decision");
+    case "key-file":
+      return t("project.searchMatch.keyFile");
+    case "blocker":
+      return t("project.searchMatch.blocker");
+    case "multiple-fields":
+      return t("project.searchMatch.multiple");
+  }
 }

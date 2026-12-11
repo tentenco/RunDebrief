@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 
-export type ToolName = "claude-code" | "codex";
+export type ToolName = "claude-code" | "codex" | "antigravity";
 
 export interface SessionSource {
   sourcePath: string;
@@ -8,10 +8,18 @@ export interface SessionSource {
   tool: ToolName;
 }
 
+export interface SubagentUsageSource {
+  sourcePath: string;
+  agentId: string;
+  mtimeMs: number;
+  sourceSizeBytes: number;
+}
+
 export interface SessionFileMetadata {
   mtimeMs: number;
   sourceSizeBytes: number;
   metadataBytesRead: number;
+  subagentUsageFiles?: readonly SubagentUsageSource[];
 }
 
 export interface DiscoveredSessionSource
@@ -107,9 +115,20 @@ export type UsageBackfillResult =
   | UsageBackfillSuccess
   | UsageBackfillFailure;
 
+export interface KnownSessionSource {
+  projectPath: string;
+  mtimeMs?: number;
+  sourceSizeBytes?: number;
+}
+
+export interface DiscoverOptions {
+  knownSources?: ReadonlyMap<string, KnownSessionSource>;
+  signal?: AbortSignal;
+}
+
 export interface SessionAdapter {
   readonly tool: ToolName;
-  discover(): AsyncGenerator<SessionDiscovery>;
+  discover(options?: DiscoverOptions): AsyncGenerator<SessionDiscovery>;
   parseIncrement(
     source: SessionSource,
     scanOffset: number,
@@ -117,6 +136,11 @@ export interface SessionAdapter {
   ): Promise<ParseResult>;
   backfillUsage?(
     source: DiscoveredSessionSource,
+    options?: ParseOptions,
+  ): Promise<UsageBackfillResult>;
+  parseSubagentUsage?(
+    source: DiscoveredSessionSource,
+    subagents: readonly SubagentUsageSource[],
     options?: ParseOptions,
   ): Promise<UsageBackfillResult>;
 }
@@ -153,4 +177,5 @@ export interface ScanMetrics {
 export interface ScanOptions {
   signal?: AbortSignal;
   usageBackfillBudgetBytes?: number;
+  targetSourcePaths?: readonly string[];
 }

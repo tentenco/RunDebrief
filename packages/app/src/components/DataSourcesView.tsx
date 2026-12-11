@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   CircleAlert,
   Database,
+  Layers,
   Route,
   ServerCog,
   Settings,
@@ -57,6 +58,9 @@ export function DataSourcesView({
   const codexProjects = projects.filter(
     (project) => project.latestSession?.tool === "codex",
   ).length;
+  const antigravityProjects = projects.filter(
+    (project) => project.latestSession?.tool === "antigravity",
+  ).length;
   const liveProjects = projects.filter((project) => project.liveStatus).length;
   const daemonReady = Boolean(runtimeStatus?.daemon.running);
   const needsService = Boolean(
@@ -67,6 +71,13 @@ export function DataSourcesView({
     runtimeStatus?.config.gatewayConfigured &&
       runtimeStatus.config.summaryModelConfigured,
   );
+  const ingestionState: SourceState = serviceError
+    ? "attention"
+    : !runtimeStatus
+      ? "checking"
+      : runtimeStatus.databaseExists && runtimeStatus.daemon.running
+        ? "ready"
+        : "attention";
 
   const sources: SourceFact[] = [
     {
@@ -90,7 +101,7 @@ export function DataSourcesView({
       label: t("sources.claudeLabel"),
       detail: t("sources.claudeDetail", { count: claudeProjects }),
       evidence: t("sources.claudeEvidence"),
-      state: serviceError ? "attention" : "ready",
+      state: ingestionState,
       icon: <Bot />,
     },
     {
@@ -98,8 +109,16 @@ export function DataSourcesView({
       label: t("sources.codexLabel"),
       detail: t("sources.codexDetail", { count: codexProjects }),
       evidence: t("sources.codexEvidence"),
-      state: serviceError ? "attention" : "ready",
+      state: ingestionState,
       icon: <Braces />,
+    },
+    {
+      id: "antigravity",
+      label: t("common.antigravity"),
+      detail: t("sources.antigravityDetail", { count: antigravityProjects }),
+      evidence: t("sources.antigravityEvidence"),
+      state: ingestionState,
+      icon: <Layers />,
     },
     {
       id: "daemon",
@@ -137,7 +156,7 @@ export function DataSourcesView({
         liveProjects > 0
           ? liveToolEvidence(projects)
           : t("sources.noLiveEvidence"),
-      state: "ready",
+      state: ingestionState,
       icon: <Activity />,
     },
     {
@@ -304,5 +323,6 @@ function liveToolEvidence(projects: Project[]): string {
   const codex = projects.filter(
     (project) => project.liveStatus?.tool === "codex",
   ).length;
-  return `Claude ${claude} · Codex ${codex}`;
+  const antigravity = projects.filter((project) => project.liveStatus?.tool === "antigravity").length;
+  return `Claude ${claude} · Codex ${codex} · Antigravity ${antigravity}`;
 }

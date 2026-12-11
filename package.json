@@ -14,6 +14,7 @@
     "dev:landing": "pnpm --filter @rundebrief/landing dev",
     "check:public": "node scripts/check-public-release.mjs",
     "debrief": "tsx packages/daemon/src/cli.ts",
+    "harness": "node scripts/run-product-harness.mjs",
     "test": "vitest run",
     "test:app-smoke": "pnpm --filter @debrief/app test:smoke"
   },

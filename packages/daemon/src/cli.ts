@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  AntigravityAdapter,
   ClaudeCodeAdapter,
   CodexAdapter,
   createCoreLogger,
@@ -15,6 +16,9 @@ import { LaunchdManager } from "./launchd.js";
 import { stageRuntimePackage } from "./runtime-package.js";
 import { runDaemon } from "./runtime.js";
 
+const TARGET_SOURCE_OPTION = "--target-source";
+const MAX_TARGET_SOURCE_PATHS = 128;
+
 async function main(): Promise<void> {
   const [command, subcommand, ...args] = process.argv.slice(2);
   if (command === "runtime" && subcommand === "verify") {
@@ -22,7 +26,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "scan") {
-    await runScan();
+    await runScan(process.argv.slice(3));
     return;
   }
   if (command !== "daemon") {
@@ -105,7 +109,7 @@ async function main(): Promise<void> {
   process.exitCode = 1;
 }
 
-async function runScan(): Promise<void> {
+async function runScan(args: string[]): Promise<void> {
   const paths = resolveRuntimePaths();
   const logger = createCoreLogger(paths.logDir);
   const db = openDatabase(paths.dbPath);
@@ -115,18 +119,23 @@ async function runScan(): Promise<void> {
   };
   process.once("SIGINT", interrupt);
   try {
+    const targetSourcePaths = parseTargetSourcePaths(args);
     const scanner = new Scanner(
       db,
       [
         new ClaudeCodeAdapter(paths.claudeProjectsRoot, logger),
         new CodexAdapter(paths.codexSessionsRoot, logger),
+        new AntigravityAdapter(paths.antigravityConversationsRoot, logger),
       ],
       new GitAdapter(logger),
       logger,
     );
     process.stdout.write(
       `${JSON.stringify(
-        await scanner.scan({ signal: abortController.signal }),
+        await scanner.scan({
+          signal: abortController.signal,
+          targetSourcePaths,
+        }),
       )}\n`,
     );
   } catch (error) {
@@ -137,6 +146,25 @@ async function runScan(): Promise<void> {
     process.removeListener("SIGINT", interrupt);
     db.close();
   }
+}
+
+function parseTargetSourcePaths(args: string[]): string[] {
+  const targets: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] !== TARGET_SOURCE_OPTION) continue;
+    const value = args[index + 1];
+    if (!value?.trim() || value.startsWith("--")) {
+      throw new Error(`${TARGET_SOURCE_OPTION} requires a value`);
+    }
+    targets.push(value);
+    if (targets.length > MAX_TARGET_SOURCE_PATHS) {
+      throw new Error(
+        `A scan accepts at most ${MAX_TARGET_SOURCE_PATHS} exact target sources`,
+      );
+    }
+    index += 1;
+  }
+  return targets;
 }
 
 function parseLineCount(args: string[]): number {

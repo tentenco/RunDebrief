@@ -1,4 +1,5 @@
 import type {
+  AccountOverviewSnapshot,
   DashboardRepository,
   DashboardSnapshot,
   Project,
@@ -7,6 +8,7 @@ import type {
   RuntimeStatus,
   SessionUsage,
   SessionTurnLogPage,
+  UsageDashboardSnapshot,
 } from "../types";
 
 export const TEST_NOW = new Date("2026-07-29T12:00:00.000Z");
@@ -76,6 +78,41 @@ export function projectFixture(overrides: Partial<Project> = {}): Project {
   };
 }
 
+/**
+ * A project whose display name was edited away from its folder (DATA-006),
+ * with a date-and-client shaped folder like the ones agents really work in.
+ * Timestamps stay relative to TEST_NOW like every other fixture.
+ */
+export function renamedFolderProjectFixture(
+  overrides: Partial<Project> = {},
+): Project {
+  const base = projectFixture({
+    id: 7,
+    path: "/Users/demo/Projects/07-17-ACME-2311-website-revamp",
+    name: "ACME website revamp",
+    client: "ACME",
+    lastActivityAt: testTimestamp(-15 * 60 * 1_000),
+  });
+  return {
+    ...base,
+    latestSession: {
+      ...base.latestSession!,
+      id: 70,
+      projectId: 7,
+      startedAt: testTimestamp(-75 * 60 * 1_000),
+      endedAt: testTimestamp(-15 * 60 * 1_000),
+      gitBranch: "feature/hero-section",
+      summary: {
+        ...base.latestSession!.summary!,
+        id: 700,
+        sessionId: 70,
+        generatedAt: testTimestamp(-10 * 60 * 1_000),
+      },
+    },
+    ...overrides,
+  };
+}
+
 export function turnLogFixture(
   sessionId = 10,
   overrides: Partial<SessionTurnLogPage> = {},
@@ -86,6 +123,7 @@ export function turnLogFixture(
       {
         ordinal: 1,
         timestamp: testTimestamp(-2 * 60 * 60 * 1_000),
+        promptSource: "user",
         userPrompt: "請完成原始對話 fixture。",
         assistantResponse: "Fixture 已完成，並保留完整回覆。",
       },
@@ -104,12 +142,20 @@ export class FixtureRepository implements DashboardRepository {
   patches: Array<{ projectId: number; patch: ProjectPatch }> = [];
   terminalProjects: number[] = [];
   editorProjects: number[] = [];
+  revision = 1;
+  revisionLoads = 0;
   snapshotLoads = 0;
+  detailLoads: number[] = [];
   runtimeStatusLoads = 0;
   daemonInstalls = 0;
   privacySecurityOpens = 0;
+  externalUrls: string[] = [];
   turnLogLoads: number[] = [];
   turnLogs = new Map<number, SessionTurnLogPage>();
+  usageDashboardLoads = 0;
+  usageDashboard: UsageDashboardSnapshot = usageDashboardFixture();
+  accountOverviewLoads = 0;
+  accountOverview: AccountOverviewSnapshot = accountOverviewFixture();
   runtimeStatus: RuntimeStatus = {
     daemon: {
       label: "com.tenten.debrief-daemon",
@@ -140,6 +186,11 @@ export class FixtureRepository implements DashboardRepository {
     this.projects = projects;
   }
 
+  async loadIndexRevision(): Promise<string> {
+    this.revisionLoads += 1;
+    return `fixture:${this.revision}`;
+  }
+
   async loadSnapshot(): Promise<DashboardSnapshot> {
     this.snapshotLoads += 1;
     return {
@@ -148,7 +199,18 @@ export class FixtureRepository implements DashboardRepository {
     };
   }
 
+  async loadUsageDashboard(): Promise<UsageDashboardSnapshot> {
+    this.usageDashboardLoads += 1;
+    return structuredClone(this.usageDashboard);
+  }
+
+  async loadAccountOverview(): Promise<AccountOverviewSnapshot> {
+    this.accountOverviewLoads += 1;
+    return structuredClone(this.accountOverview);
+  }
+
   async loadProjectDetail(projectId: number): Promise<ProjectDetail> {
+    this.detailLoads.push(projectId);
     const project = this.projects.find((candidate) => candidate.id === projectId);
     if (!project) throw new Error("Missing fixture project");
     return {
@@ -159,7 +221,7 @@ export class FixtureRepository implements DashboardRepository {
     };
   }
 
-  async loadSessionTurnLog(sessionId: number): Promise<SessionTurnLogPage> {
+  async loadSessionTurnLog(sessionId: number, _limit?: number, _cursor?: string): Promise<SessionTurnLogPage> {
     this.turnLogLoads.push(sessionId);
     return structuredClone(
       this.turnLogs.get(sessionId) ?? turnLogFixture(sessionId),
@@ -190,8 +252,13 @@ export class FixtureRepository implements DashboardRepository {
     this.privacySecurityOpens += 1;
   }
 
+  async openExternalUrl(url: string): Promise<void> {
+    this.externalUrls.push(url);
+  }
+
   async setAcknowledged(summaryId: number): Promise<void> {
     this.acknowledged.push(summaryId);
+    this.revision += 1;
   }
 
   async updateProject(
@@ -202,6 +269,7 @@ export class FixtureRepository implements DashboardRepository {
     this.projects = this.projects.map((project) =>
       project.id === projectId ? { ...project, ...patch } : project,
     );
+    this.revision += 1;
   }
 
   async openTerminal(project: Project): Promise<void> {
@@ -227,4 +295,159 @@ export class FixtureRepository implements DashboardRepository {
   async reportFirstPaint(): Promise<null> {
     return null;
   }
+}
+
+export function usageDashboardFixture(
+  overrides: Partial<UsageDashboardSnapshot> = {},
+): UsageDashboardSnapshot {
+  return {
+    supported: true,
+    loadedAt: testTimestamp(),
+    buckets: [
+      {
+        day: "2026-07-28",
+        tool: "codex",
+        model: "gpt-5.6-sol",
+        indexedSessions: 4,
+        observedSessions: 3,
+        knownTotalSessions: 3,
+        completeSessions: 3,
+        partialSessions: 0,
+        totalTokens: 1_200_000,
+        inputTokens: 1_000_000,
+        cacheReadInputTokens: 400_000,
+        cacheCreationInputTokens: 100_000,
+        outputTokens: 200_000,
+        reasoningOutputTokens: 50_000,
+      },
+      {
+        day: "2026-07-29",
+        tool: "claude-code",
+        model: "claude-opus-4-1",
+        indexedSessions: 6,
+        observedSessions: 2,
+        knownTotalSessions: 2,
+        completeSessions: 1,
+        partialSessions: 1,
+        totalTokens: 800_000,
+        inputTokens: 700_000,
+        cacheReadInputTokens: 350_000,
+        cacheCreationInputTokens: 50_000,
+        outputTokens: 100_000,
+        reasoningOutputTokens: 0,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+export function accountOverviewFixture(
+  overrides: Partial<AccountOverviewSnapshot> = {},
+): AccountOverviewSnapshot {
+  return {
+    loadedAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000),
+    unattributedActivity30d: [
+      {
+        tool: "codex",
+        activity: {
+          totalTokens: 987_654,
+          requestCount: 32,
+          lastUsedAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 60,
+        },
+      },
+    ],
+    localToolUsage30d: [
+      {
+        tool: "grok",
+        source: "cc-switch",
+        state: "available",
+        indexedSessions: 9,
+        observedSessions: 9,
+        requestCount: 134,
+        totalTokens: 855_571_396,
+        lastActivityAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 120,
+        models: [
+          { model: "grok-4.6-build", totalTokens: 855_571_396, requestCount: 134 },
+        ],
+      },
+      {
+        tool: "deepseek",
+        source: "deepseek-native",
+        state: "partial",
+        indexedSessions: 72,
+        observedSessions: 1,
+        requestCount: 2,
+        totalTokens: 28_209,
+        lastActivityAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 300,
+        models: [
+          { model: "deepseek-v4.1-flash", totalTokens: 28_209, requestCount: 2 },
+        ],
+      },
+      {
+        tool: "muse",
+        source: "muse-native",
+        state: "partial",
+        indexedSessions: 19,
+        observedSessions: 4,
+        requestCount: 0,
+        totalTokens: 12_785_772,
+        lastActivityAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 540,
+        models: [
+          { model: "muse-spark-1.3-contributor", totalTokens: 12_785_772, requestCount: 0 },
+        ],
+      },
+      {
+        tool: "gemini-antigravity",
+        source: "antigravity-native",
+        state: "metadata-unavailable",
+        indexedSessions: 8,
+        observedSessions: 0,
+        requestCount: 0,
+        totalTokens: null,
+        lastActivityAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 720,
+        models: [],
+      },
+    ],
+    sourceStatus: {
+      nativeCodex: "available",
+      nativeClaude: "available",
+      ccSwitch: "available",
+      ccSwitchSchemaVersion: 16,
+    },
+    profiles: [
+      {
+        id: "fixture-codex-account",
+        tool: "codex",
+        kind: "account",
+        displayName: "Codex Fixture",
+        email: "codex@example.invalid",
+        organization: "Fixture Org",
+        plan: "team",
+        profileNames: ["Work", "Review"],
+        activeNative: true,
+        activeInCcSwitch: true,
+        source: "native-and-cc-switch",
+        activity30d: {
+          totalTokens: 12_345_678,
+          requestCount: 456,
+          lastUsedAtEpochSeconds: Math.floor(TEST_NOW.getTime() / 1_000) - 180,
+        },
+      },
+      {
+        id: "fixture-claude-profile",
+        tool: "claude-code",
+        kind: "profile",
+        displayName: null,
+        email: null,
+        organization: null,
+        plan: null,
+        profileNames: ["Claude Team"],
+        activeNative: false,
+        activeInCcSwitch: true,
+        source: "cc-switch",
+        activity30d: null,
+      },
+    ],
+    ...overrides,
+  };
 }

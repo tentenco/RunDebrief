@@ -85,16 +85,13 @@ test("D-012 sanitizes legacy progress while preserving safe original evidence", 
 
   const turnLog = detail.locator("details.turn-log").first();
   await expect(turnLog).toBeVisible();
-  await turnLog.locator(":scope > summary").click();
+  await expect(turnLog).toHaveAttribute("open", "");
   await expect(turnLog.locator("script")).toHaveCount(0);
   await expect(turnLog.locator("img")).toHaveCount(0);
-  await expect(turnLog.locator("a")).toHaveCount(0);
-  await expect(
-    turnLog.getByText("Image blocked: remote fixture"),
-  ).toBeVisible();
-  await expect(
-    turnLog.getByRole("note", { name: "External link disabled" }),
-  ).toBeVisible();
+  const rawPrompt = turnLog.locator(".turn-log-prompt");
+  await expect(rawPrompt).toContainText("[External fixture link](https://example.invalid/docs)");
+  await expect(rawPrompt).toContainText("![remote fixture]");
+  await expect(rawPrompt.locator("a, img, script")).toHaveCount(0);
 
   const response = turnLog.locator("details.turn-response");
   await response.locator(":scope > summary").click();
@@ -139,7 +136,7 @@ for (const viewport of [
         .click();
       const turnLog = detail.locator("details.turn-log").first();
       await expect(turnLog).toBeVisible();
-      await turnLog.locator(":scope > summary").click();
+      await expect(turnLog).toHaveAttribute("open", "");
       const response = turnLog.locator("details.turn-response");
       await response.locator(":scope > summary").click();
       await response.scrollIntoViewIfNeeded();
@@ -167,6 +164,7 @@ async function openFixture(page: Page, theme: "light" | "dark") {
     .getByTestId("project-card-1201")
     .getByRole("button", { name: /d012-summary-fixture/ })
     .click();
+  await page.locator(".inspector-context > summary").click();
 }
 
 async function assertNoHorizontalOverflow(

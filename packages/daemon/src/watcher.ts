@@ -7,6 +7,7 @@ import { systemClock } from "./types.js";
 export interface SessionRoots {
   claudeProjectsRoot: string;
   codexSessionsRoot: string;
+  antigravityConversationsRoot?: string;
 }
 
 export type SessionObserved = (
@@ -46,10 +47,13 @@ export class SessionFileWatcher {
       void this.observeExisting(sourcePath);
     });
     this.watcher.on("change", (sourcePath) => {
-      this.onObserved(sourcePath, this.clock.now());
+      this.onObserved(normalizeObservedSource(sourcePath), this.clock.now());
     });
     this.watcher.on("unlink", (sourcePath) => {
-      this.onRemoved(sourcePath);
+      // A WAL checkpoint or subagent file cleanup does not remove the parent session.
+      if (!sourcePath.endsWith(".db-wal") && !isClaudeSubagentFile(sourcePath)) {
+        this.onRemoved(sourcePath);
+      }
     });
     this.watcher.on("error", (error) => {
       this.logger.error(
@@ -75,7 +79,7 @@ export class SessionFileWatcher {
   private async observeExisting(sourcePath: string): Promise<void> {
     try {
       const stat = await fs.stat(sourcePath);
-      this.onObserved(sourcePath, stat.mtime);
+      this.onObserved(normalizeObservedSource(sourcePath), stat.mtime);
     } catch (error) {
       this.logger.warn(
         {
@@ -92,6 +96,27 @@ export class SessionFileWatcher {
 export function buildWatchPatterns(roots: SessionRoots): string[] {
   return [
     path.join(roots.claudeProjectsRoot, "*", "*.jsonl"),
+    path.join(roots.claudeProjectsRoot, "*", "*", "subagents", "*.jsonl"),
     path.join(roots.codexSessionsRoot, "**", "*.jsonl"),
+    ...(roots.antigravityConversationsRoot ? [
+      path.join(roots.antigravityConversationsRoot, "*.db"),
+      path.join(roots.antigravityConversationsRoot, "*.db-wal"),
+    ] : []),
   ];
+}
+
+function isClaudeSubagentFile(sourcePath: string): boolean {
+  return (
+    sourcePath.endsWith(".jsonl") &&
+    path.basename(path.dirname(sourcePath)) === "subagents"
+  );
+}
+
+function normalizeObservedSource(sourcePath: string): string {
+  if (sourcePath.endsWith(".db-wal")) return sourcePath.slice(0, -4);
+  if (isClaudeSubagentFile(sourcePath)) {
+    const sessionDir = path.dirname(path.dirname(sourcePath));
+    return `${sessionDir}.jsonl`;
+  }
+  return sourcePath;
 }

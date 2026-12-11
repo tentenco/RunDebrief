@@ -1,3 +1,4 @@
+export { AntigravityAdapter } from "./adapters/antigravity.js";
 export { ClaudeCodeAdapter } from "./adapters/claude-code.js";
 export { CodexAdapter } from "./adapters/codex.js";
 export { GitAdapter } from "./adapters/git.js";
@@ -7,7 +8,9 @@ export { createCoreLogger } from "./logger.js";
 export { Scanner } from "./scanner.js";
 export type {
   DiscoveredSessionSource,
+  DiscoverOptions,
   GitSnapshot,
+  KnownSessionSource,
   ParseOptions,
   ParseResult,
   RuleExtraction,

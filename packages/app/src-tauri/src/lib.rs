@@ -4,15 +4,42 @@ use sqlx::Connection;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
+use tokio::sync::Mutex;
 
+mod account_overview;
+mod local_tool_usage;
+mod recovery;
 mod turn_log;
 
 struct StartupClock(Instant);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DatabaseFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+struct ObservedDatabase {
+    path: PathBuf,
+    identity: DatabaseFileIdentity,
+    connection: SqliteConnection,
+}
+
+#[derive(Default)]
+struct IndexRevisionObserver {
+    generation: u64,
+    observed: Option<ObservedDatabase>,
+}
+
+#[derive(Default)]
+struct IndexRevisionState(Mutex<IndexRevisionObserver>);
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,9 +126,102 @@ fn get_database_url(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_runtime_status(app: AppHandle) -> Result<RuntimeStatus, String> {
-    let daemon = run_daemon_cli(&app, &["daemon", "status"], DAEMON_STATUS_COMMAND_TIMEOUT)?;
-    runtime_status(&app, daemon)
+async fn get_index_revision(
+    app: AppHandle,
+    observer: State<'_, IndexRevisionState>,
+) -> Result<String, String> {
+    let path = database_path(&app)?;
+    let mut observer = observer.0.lock().await;
+    observer.revision(&path).await.inspect_err(|_| {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "debrief_index_revision_failed",
+                "reason": "database-unavailable",
+            })
+        );
+    })
+}
+
+impl IndexRevisionObserver {
+    async fn revision(&mut self, path: &Path) -> Result<String, String> {
+        if !path.is_file() {
+            return Err("Debrief database does not exist yet.".to_owned());
+        }
+        let identity = database_file_identity(path)?;
+        let reconnect = self
+            .observed
+            .as_ref()
+            .is_none_or(|observed| observed.path != path || observed.identity != identity);
+        if reconnect {
+            self.observed = None;
+            self.generation = self.generation.saturating_add(1);
+            self.observed = Some(ObservedDatabase {
+                path: path.to_owned(),
+                identity,
+                connection: read_connection(path).await?,
+            });
+        }
+
+        let observed = self
+            .observed
+            .as_mut()
+            .ok_or_else(|| "Debrief revision observer is unavailable.".to_owned())?;
+        match sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+            .fetch_one(&mut observed.connection)
+            .await
+        {
+            Ok(data_version) => Ok(format!("{}:{data_version}", self.generation)),
+            Err(error) => {
+                self.observed = None;
+                Err(database_error(error))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn disconnect(&mut self) {
+        self.observed = None;
+    }
+}
+
+fn database_file_identity(path: &Path) -> Result<DatabaseFileIdentity, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("Could not inspect the Debrief database: {error}"))?;
+    Ok(DatabaseFileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+async fn read_connection(path: &Path) -> Result<SqliteConnection, String> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(2));
+    SqliteConnection::connect_with(&options)
+        .await
+        .map_err(database_error)
+}
+
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|_| "Background command task failed.".to_owned())?
+}
+
+#[tauri::command]
+async fn get_runtime_status(app: AppHandle) -> Result<RuntimeStatus, String> {
+    run_blocking(move || {
+        let daemon = query_launchd_daemon_status(&app)?;
+        runtime_status(&app, daemon)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -109,6 +229,7 @@ async fn get_session_turn_log(
     app: AppHandle,
     session_id: i64,
     limit: Option<u32>,
+    inputs_only: Option<bool>,
 ) -> Result<turn_log::SessionTurnLogPage, String> {
     let database =
         database_path(&app).map_err(|_| "無法讀取這個 session 的原始紀錄。".to_owned())?;
@@ -116,41 +237,112 @@ async fn get_session_turn_log(
         .path()
         .home_dir()
         .map_err(|_| "無法讀取這個 session 的原始紀錄。".to_owned())?;
-    turn_log::load_session_turn_log(&database, &home, session_id, limit)
+    turn_log::load_session_turn_log(
+        &database,
+        &home,
+        session_id,
+        limit,
+        inputs_only.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "session_turn_log_failed",
+                "sessionId": session_id,
+                "reason": error.category(),
+            })
+        );
+        error.user_message().to_owned()
+    })
+}
+
+#[tauri::command]
+async fn get_earlier_session_turn_log(
+    app: AppHandle,
+    session_id: i64,
+    cursor: String,
+    inputs_only: Option<bool>,
+) -> Result<turn_log::SessionTurnLogPage, String> {
+    // Only fixed machine categories cross this boundary; UI localizes them.
+    let database = database_path(&app).map_err(|_| "read_failed".to_owned())?;
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|_| "read_failed".to_owned())?;
+    turn_log::load_earlier_session_turn_log(&database, &home, session_id, cursor)
         .await
-        .map_err(|error| {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "session_turn_log_failed",
-                    "sessionId": session_id,
-                    "reason": error.category(),
-                })
-            );
-            error.user_message().to_owned()
+        .map(|page| {
+            if inputs_only.unwrap_or(false) {
+                page.into_inputs_only()
+            } else {
+                page
+            }
         })
+        .map_err(|error| error.category().to_owned())
 }
 
 #[tauri::command]
-fn install_daemon(app: AppHandle) -> Result<RuntimeStatus, String> {
-    let resource = daemon_resource_path(&app)?;
-    let source = resource
-        .to_str()
-        .ok_or_else(|| "Bundled daemon path is not valid UTF-8.".to_owned())?;
-    let daemon = run_daemon_cli(
-        &app,
-        &["daemon", "install", "--runtime-source", source],
-        DAEMON_INSTALL_COMMAND_TIMEOUT,
-    )?;
-    runtime_status(&app, daemon)
+async fn install_daemon(app: AppHandle) -> Result<RuntimeStatus, String> {
+    run_blocking(move || {
+        let resource = daemon_resource_path(&app)?;
+        let source = resource
+            .to_str()
+            .ok_or_else(|| "Bundled daemon path is not valid UTF-8.".to_owned())?;
+        let daemon = run_daemon_cli(
+            &app,
+            &["daemon", "install", "--runtime-source", source],
+            DAEMON_INSTALL_COMMAND_TIMEOUT,
+        )?;
+        runtime_status(&app, daemon)
+    })
+    .await
 }
 
 #[tauri::command]
-fn open_privacy_security() -> Result<(), String> {
-    if open_system_settings(PRIVACY_SECURITY_URL).is_ok() {
-        return Ok(());
+async fn open_privacy_security() -> Result<(), String> {
+    run_blocking(|| {
+        if open_system_settings(PRIVACY_SECURITY_URL).is_ok() {
+            return Ok(());
+        }
+        open_system_settings(LEGACY_PRIVACY_SECURITY_URL)
+    })
+    .await
+}
+
+const MAX_EXTERNAL_URL_LENGTH: usize = 8 * 1024;
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    validate_external_url(&url)?;
+    run_blocking(move || {
+        let validated = validate_external_url(&url)?;
+        let mut command = Command::new("/usr/bin/open");
+        command.arg(validated);
+        spawn_reaped_command(
+            &mut command,
+            APPLICATION_OPEN_REAPER_TIMEOUT,
+            APPLICATION_OPEN_REAPER_POLL_INTERVAL,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Could not open the external URL: {error}"))
+    })
+    .await
+}
+
+fn validate_external_url(value: &str) -> Result<&str, String> {
+    if value.len() > MAX_EXTERNAL_URL_LENGTH {
+        return Err("External URL is unexpectedly large.".to_owned());
     }
-    open_system_settings(LEGACY_PRIVACY_SECURITY_URL)
+    let parsed = url::Url::parse(value).map_err(|_| "External URL is invalid.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Only absolute HTTP and HTTPS URLs may be opened.".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("External URLs containing credentials are not allowed.".to_owned());
+    }
+    Ok(value)
 }
 
 #[tauri::command]
@@ -169,14 +361,7 @@ fn report_frontend_error(message: String) {
 fn report_frontend_event(name: String, clock: State<'_, StartupClock>) {
     if matches!(
         name.as_str(),
-        "database-loaded"
-            | "projects-loaded"
-            | "sessions-loaded"
-            | "summaries-loaded"
-            | "live-status-loaded"
-            | "data-loaded"
-            | "dom-commit"
-            | "raf-unavailable"
+        "database-loaded" | "data-loaded" | "dom-commit" | "raf-unavailable"
     ) {
         println!(
             "{}",
@@ -190,11 +375,11 @@ fn report_frontend_event(name: String, clock: State<'_, StartupClock>) {
 }
 
 #[tauri::command]
-fn copy_recap(recap: String) -> Result<(), String> {
+async fn copy_recap(recap: String) -> Result<(), String> {
     if recap.len() > 2 * 1024 * 1024 {
         return Err("Recap is unexpectedly large.".to_owned());
     }
-    write_clipboard(recap.as_bytes())
+    run_blocking(move || write_clipboard(recap.as_bytes())).await
 }
 
 fn write_clipboard(contents: &[u8]) -> Result<(), String> {
@@ -282,31 +467,51 @@ async fn update_project_hidden(path: &Path, project_id: i64, hidden: bool) -> Re
 }
 
 #[tauri::command]
-async fn set_project_client(
+async fn set_project_metadata(
     app: AppHandle,
     project_id: i64,
+    name: String,
     client: Option<String>,
 ) -> Result<(), String> {
-    let normalized = client
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    if normalized
+    update_project_metadata(&database_path(&app)?, project_id, &name, client.as_deref()).await
+}
+
+fn normalize_project_metadata(
+    project_id: i64,
+    name: &str,
+    client: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    if project_id <= 0 {
+        return Err("Project identifier is invalid.".to_owned());
+    }
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err("Project name must be between 1 and 200 characters.".to_owned());
+    }
+    let client = client
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if client
         .as_ref()
         .is_some_and(|value| value.chars().count() > 120)
     {
         return Err("Client name is too long.".to_owned());
     }
-    update_project_client(&database_path(&app)?, project_id, normalized).await
+    Ok((name, client))
 }
 
-async fn update_project_client(
+async fn update_project_metadata(
     path: &Path,
     project_id: i64,
-    client: Option<String>,
+    name: &str,
+    client: Option<&str>,
 ) -> Result<(), String> {
+    let (name, client) = normalize_project_metadata(project_id, name, client)?;
     let mut db = write_connection(path).await?;
-    let result = sqlx::query("UPDATE projects SET client = ? WHERE id = ?")
-        .bind(client)
+    let result = sqlx::query("UPDATE projects SET name = ?, client = ? WHERE id = ?")
+        .bind(&name)
+        .bind(client.as_deref())
         .bind(project_id)
         .execute(&mut db)
         .await
@@ -315,98 +520,137 @@ async fn update_project_client(
 }
 
 #[tauri::command]
-async fn set_project_name(app: AppHandle, project_id: i64, name: String) -> Result<(), String> {
-    let normalized = name.trim();
-    if normalized.is_empty() || normalized.chars().count() > 200 {
-        return Err("Project name must be between 1 and 200 characters.".to_owned());
-    }
-    update_project_name(&database_path(&app)?, project_id, normalized).await
-}
-
-async fn update_project_name(path: &Path, project_id: i64, name: &str) -> Result<(), String> {
-    let mut db = write_connection(path).await?;
-    let result = sqlx::query("UPDATE projects SET name = ? WHERE id = ?")
-        .bind(name)
-        .bind(project_id)
-        .execute(&mut db)
-        .await
-        .map_err(database_error)?;
-    require_one_row(result.rows_affected())
-}
-
-#[tauri::command]
-fn open_in_editor(app: AppHandle, project_path: String) -> Result<(), String> {
-    let project_path = validate_project_path(&project_path)?;
-    let config = read_config(&app);
-    let Some(configured) = config.editor_cmd.as_deref() else {
-        return open_detected_editor(&project_path);
-    };
-    let parts = split_command(configured)?;
-    let executable = parts
-        .first()
-        .ok_or_else(|| "Editor command is empty.".to_owned())?;
-    let executable_name = Path::new(executable)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(executable);
-    if !matches!(executable_name, "cursor" | "code" | "zed") {
-        return Err("editorCmd must invoke cursor, code, or zed.".to_owned());
-    }
-
-    match Command::new(executable)
-        .args(&parts[1..])
-        .arg(&project_path)
-        .spawn()
-    {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            open_editor_app(executable_name, &project_path)
+async fn open_in_editor(app: AppHandle, project_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let project_path = validate_project_path(&project_path)?;
+        let config = read_config(&app);
+        let Some(configured) = config.editor_cmd.as_deref() else {
+            return open_detected_editor(&project_path);
+        };
+        let parts = split_command(configured)?;
+        let executable = parts
+            .first()
+            .ok_or_else(|| "Editor command is empty.".to_owned())?;
+        let executable_name = Path::new(executable)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(executable);
+        if !matches!(executable_name, "cursor" | "code" | "zed") {
+            return Err("editorCmd must invoke cursor, code, or zed.".to_owned());
         }
-        Err(error) => Err(format!("Could not open editor: {error}")),
-    }
+
+        match Command::new(executable)
+            .args(&parts[1..])
+            .arg(&project_path)
+            .spawn()
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                open_editor_app(executable_name, &project_path)
+            }
+            Err(error) => Err(format!("Could not open editor: {error}")),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-fn open_in_visual_studio_code(project_path: String) -> Result<(), String> {
-    let project_path = validate_project_path(&project_path)?;
-    let applications_directory = Path::new(APPLICATIONS_DIRECTORY);
-    if applications_directory
-        .join(VISUAL_STUDIO_CODE_BUNDLE)
-        .is_dir()
-    {
-        return open_application_at(
+async fn open_in_visual_studio_code(project_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let project_path = validate_project_path(&project_path)?;
+        let applications_directory = Path::new(APPLICATIONS_DIRECTORY);
+        if applications_directory
+            .join(VISUAL_STUDIO_CODE_BUNDLE)
+            .is_dir()
+        {
+            return open_application_at(
+                &project_path,
+                applications_directory,
+                VISUAL_STUDIO_CODE_BUNDLE,
+                "Visual Studio Code",
+            );
+        }
+        if executable_available("code") {
+            return open_executable_at("code", &project_path, "Visual Studio Code");
+        }
+        Err("Visual Studio Code is not installed and its code CLI is unavailable.".to_owned())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_in_warp(project_path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let project_path = validate_project_path(&project_path)?;
+        open_application_at(
             &project_path,
-            applications_directory,
-            VISUAL_STUDIO_CODE_BUNDLE,
-            "Visual Studio Code",
-        );
-    }
-    if executable_available("code") {
-        return open_executable_at("code", &project_path, "Visual Studio Code");
-    }
-    Err("Visual Studio Code is not installed and its code CLI is unavailable.".to_owned())
+            Path::new(APPLICATIONS_DIRECTORY),
+            WARP_BUNDLE,
+            "Warp",
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn open_in_warp(project_path: String) -> Result<(), String> {
-    let project_path = validate_project_path(&project_path)?;
-    open_application_at(
-        &project_path,
-        Path::new(APPLICATIONS_DIRECTORY),
-        WARP_BUNDLE,
-        "Warp",
-    )
-}
-
-#[tauri::command]
-fn open_in_terminal(
+async fn open_in_terminal(
     app: AppHandle,
     project_path: String,
     tmux_target: Option<String>,
 ) -> Result<(), String> {
-    let project_path = validate_project_path(&project_path)?;
-    let terminal = terminal_app(&app);
-    open_terminal_at(&project_path, terminal, tmux_target)
+    run_blocking(move || {
+        let project_path = validate_project_path(&project_path)?;
+        let terminal = terminal_app(&app);
+        open_terminal_at(&project_path, terminal, tmux_target)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn resume_agent_in_terminal(
+    app: AppHandle,
+    project_path: String,
+    tool: String,
+    external_session_id: Option<String>,
+) -> Result<(), String> {
+    run_blocking(move || {
+        let project_path = validate_project_path(&project_path)?;
+        let (cli_base, session_id) =
+            recovery::validated_resume_cli_parts(&tool, external_session_id.as_deref())?;
+        let terminal = terminal_app(&app);
+        resume_agent_in_terminal_at(&project_path, terminal, cli_base, session_id.as_deref())
+    })
+    .await
+}
+
+fn resume_agent_in_terminal_at(
+    project_path: &Path,
+    terminal: &str,
+    cli_base: &str,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    let resume_cli = match session_id {
+        Some(id) => format!("{cli_base} {id}"),
+        None => cli_base.to_owned(),
+    };
+    let script = if terminal == "iTerm" {
+        ITERM_RESUME_SCRIPT
+    } else {
+        TERMINAL_RESUME_SCRIPT
+    };
+    let output = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .arg("--")
+        .arg(project_path)
+        .arg(resume_cli)
+        .output()
+        .map_err(|error| format!("Could not open terminal: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("Terminal did not accept the resume command.".to_owned())
+    }
 }
 
 fn open_terminal_at(
@@ -473,27 +717,136 @@ fn runtime_status(app: &AppHandle, daemon: DaemonStatus) -> Result<RuntimeStatus
     if daemon.label != DAEMON_LABEL {
         return Err("Daemon status returned an unexpected launchd label.".to_owned());
     }
-    let config = read_config(app);
+    let config_file =
+        config_path(app).ok_or_else(|| "Could not resolve Debrief config path.".to_owned())?;
+    let (config_exists, config) = load_config_at(&config_file);
     Ok(RuntimeStatus {
         daemon,
-        config: config_status_at(
-            &config_path(app).ok_or_else(|| "Could not resolve Debrief config path.".to_owned())?,
-        ),
+        config: config_status_from(config_exists, &config),
         applications: application_capabilities_at(&config, Path::new(APPLICATIONS_DIRECTORY)),
         database_exists: database_path(app)?.is_file(),
     })
 }
 
-fn config_status_at(path: &Path) -> ConfigStatus {
+fn load_config_at(path: &Path) -> (bool, AppConfig) {
     let exists = path.is_file();
-    let config = fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<AppConfig>(&contents).ok())
-        .unwrap_or_default();
+    let config = if exists {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| serde_json::from_str::<AppConfig>(&contents).ok())
+            .unwrap_or_default()
+    } else {
+        AppConfig::default()
+    };
+    (exists, config)
+}
+
+fn config_status_from(exists: bool, config: &AppConfig) -> ConfigStatus {
     ConfigStatus {
         exists,
         gateway_configured: configured(config.gateway_url.as_deref()),
         summary_model_configured: configured(config.summary_model.as_deref()),
+    }
+}
+
+#[cfg(test)]
+fn config_status_at(path: &Path) -> ConfigStatus {
+    let (exists, config) = load_config_at(path);
+    config_status_from(exists, &config)
+}
+
+fn launch_agents_plist_path(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    if let Some(configured) = env::var_os("DEBRIEF_LAUNCH_AGENTS_DIR") {
+        let path = PathBuf::from(configured);
+        if !path.is_absolute() {
+            return Err("DEBRIEF_LAUNCH_AGENTS_DIR must be absolute.".to_owned());
+        }
+        return Ok(path.join(format!("{DAEMON_LABEL}.plist")));
+    }
+    app.path()
+        .home_dir()
+        .map(|home| {
+            home.join("Library")
+                .join("LaunchAgents")
+                .join(format!("{DAEMON_LABEL}.plist"))
+        })
+        .map_err(|error| format!("Could not resolve home directory: {error}"))
+}
+
+fn current_uid() -> &'static str {
+    static UID: OnceLock<String> = OnceLock::new();
+    UID.get_or_init(|| {
+        Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .unwrap_or_else(|| "0".to_owned())
+    })
+}
+
+fn query_launchd_daemon_status(app: &AppHandle) -> Result<DaemonStatus, String> {
+    let plist = launch_agents_plist_path(app)?;
+    Ok(query_launchd_daemon_status_at(&plist, current_uid()))
+}
+
+fn query_launchd_daemon_status_at(plist_path: &Path, uid: &str) -> DaemonStatus {
+    let installed = plist_path.is_file();
+    let mut command = Command::new("/bin/launchctl");
+    command.args(["print", &format!("gui/{uid}/{DAEMON_LABEL}")]);
+    match command_output_with_timeout(command, DAEMON_STATUS_COMMAND_TIMEOUT) {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_launchctl_status(&stdout, installed)
+        }
+        _ => DaemonStatus {
+            label: DAEMON_LABEL.to_owned(),
+            installed,
+            running: false,
+            pid: None,
+            state: None,
+            runtime_version: None,
+        },
+    }
+}
+
+fn parse_launchctl_status(stdout: &str, installed: bool) -> DaemonStatus {
+    let mut state: Option<String> = None;
+    let mut pid: Option<u64> = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if state.is_none() {
+            if let Some(raw_state) = trimmed.strip_prefix("state = ") {
+                let value = raw_state.trim();
+                if !value.is_empty() {
+                    state = Some(value.to_owned());
+                }
+            }
+        }
+        if pid.is_none() {
+            if let Some(raw_pid) = trimmed.strip_prefix("pid = ") {
+                let digits = raw_pid.trim_end_matches('\r');
+                if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    pid = digits.parse::<u64>().ok();
+                }
+            }
+        }
+        if state.is_some() && pid.is_some() {
+            break;
+        }
+    }
+    let running = state.as_deref() == Some("running");
+    DaemonStatus {
+        label: DAEMON_LABEL.to_owned(),
+        installed,
+        running,
+        pid,
+        state,
+        runtime_version: None,
     }
 }
 
@@ -555,6 +908,7 @@ fn command_output_with_timeout(mut command: Command, timeout: Duration) -> Resul
         .spawn()
         .map_err(|error| format!("Could not start the Debrief background service: {error}"))?;
     let started = Instant::now();
+    let mut poll_interval = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
@@ -563,7 +917,8 @@ fn command_output_with_timeout(mut command: Command, timeout: Duration) -> Resul
                     .map_err(|error| format!("Could not read background service status: {error}"));
             }
             Ok(None) if started.elapsed() < timeout => {
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(poll_interval);
+                poll_interval = (poll_interval * 2).min(Duration::from_millis(25));
             }
             Ok(None) => {
                 let _ = child.kill();
@@ -939,10 +1294,42 @@ on run argv
 end run
 "#;
 
+const TERMINAL_RESUME_SCRIPT: &str = r#"
+on run argv
+  set projectPath to item 1 of argv
+  set resumeCmd to item 2 of argv
+  tell application "Terminal"
+    activate
+    do script "cd " & quoted form of projectPath & " && " & resumeCmd
+  end tell
+end run
+"#;
+
+const ITERM_RESUME_SCRIPT: &str = r#"
+on run argv
+  set projectPath to item 1 of argv
+  set resumeCmd to item 2 of argv
+  set terminalCommand to "cd " & quoted form of projectPath & " && " & resumeCmd
+  tell application "iTerm"
+    activate
+    if (count of windows) is 0 then
+      set terminalWindow to (create window with default profile)
+      tell current session of terminalWindow to write text terminalCommand
+    else
+      tell current window
+        set terminalTab to (create tab with default profile)
+        tell current session of terminalTab to write text terminalCommand
+      end tell
+    end if
+  end tell
+end run
+"#;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(StartupClock(Instant::now()))
+        .manage(IndexRevisionState::default())
         .plugin(tauri_plugin_sql::Builder::default().build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -981,11 +1368,16 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            account_overview::get_account_overview,
+            recovery::get_recovery_snapshot,
             get_database_url,
+            get_index_revision,
             get_runtime_status,
             get_session_turn_log,
+            get_earlier_session_turn_log,
             install_daemon,
             open_privacy_security,
+            open_external_url,
             copy_recap,
             report_first_paint,
             report_frontend_error,
@@ -993,12 +1385,12 @@ pub fn run() {
             set_summary_acknowledged,
             set_project_pinned,
             set_project_hidden,
-            set_project_client,
-            set_project_name,
+            set_project_metadata,
             open_in_editor,
             open_in_visual_studio_code,
             open_in_warp,
-            open_in_terminal
+            open_in_terminal,
+            resume_agent_in_terminal
         ])
         .run(tauri::generate_context!())
         .expect("error while running Debrief");
@@ -1008,15 +1400,36 @@ pub fn run() {
 mod tests {
     use super::{
         application_capabilities_at, command_output_with_timeout, config_status_at, copy_recap,
-        open_application_at, open_detected_editor, open_terminal_at, sanitized_process_message,
-        spawn_reaped_command, split_command, update_project_client, update_project_hidden,
-        update_project_name, update_project_pinned, update_summary_acknowledged,
+        normalize_project_metadata, open_application_at, open_detected_editor, open_terminal_at,
+        parse_launchctl_status, query_launchd_daemon_status_at, sanitized_process_message,
+        spawn_reaped_command, split_command, update_project_hidden, update_project_metadata,
+        update_project_pinned, update_summary_acknowledged, validate_external_url,
         validate_project_path, validate_tmux_target, write_clipboard, AppConfig, DaemonStatus,
-        APPLICATIONS_DIRECTORY, APPLICATION_OPEN_REAPER_POLL_INTERVAL,
+        IndexRevisionObserver, APPLICATIONS_DIRECTORY, APPLICATION_OPEN_REAPER_POLL_INTERVAL,
         APPLICATION_OPEN_REAPER_TIMEOUT, DAEMON_CLI_PATH, DAEMON_INSTALL_COMMAND_TIMEOUT,
         DAEMON_LABEL, DAEMON_NODE_PATH, DAEMON_STATUS_COMMAND_TIMEOUT, LEGACY_PRIVACY_SECURITY_URL,
         PRIVACY_SECURITY_URL, VISUAL_STUDIO_CODE_BUNDLE, WARP_BUNDLE,
     };
+
+    #[test]
+    fn external_urls_allow_only_safe_browser_destinations() {
+        assert_eq!(
+            validate_external_url("https://example.com/docs?q=debrief#gate").unwrap(),
+            "https://example.com/docs?q=debrief#gate"
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:1420/status").unwrap(),
+            "http://127.0.0.1:1420/status"
+        );
+        for rejected in [
+            "file:///Users/demo/.debrief/config.json",
+            "javascript:alert(1)",
+            "https://user:secret@example.com/private",
+            "/relative/path",
+        ] {
+            assert!(validate_external_url(rejected).is_err(), "{rejected}");
+        }
+    }
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
     use sqlx::{Connection, Row};
     use std::env;
@@ -1233,6 +1646,213 @@ mod tests {
     }
 
     #[test]
+    fn project_metadata_validation_normalizes_and_enforces_bounds() {
+        assert_eq!(
+            normalize_project_metadata(1, "  Renamed  ", Some("  Example Co  ")).unwrap(),
+            ("Renamed".to_owned(), Some("Example Co".to_owned())),
+        );
+        assert_eq!(
+            normalize_project_metadata(1, "Renamed", Some("   ")).unwrap(),
+            ("Renamed".to_owned(), None),
+        );
+        assert!(normalize_project_metadata(0, "Renamed", None).is_err());
+        assert!(normalize_project_metadata(1, "   ", None).is_err());
+        assert!(normalize_project_metadata(1, &"n".repeat(200), None).is_ok());
+        assert!(normalize_project_metadata(1, &"n".repeat(201), None).is_err());
+        assert!(normalize_project_metadata(1, "Renamed", Some(&"c".repeat(120))).is_ok());
+        assert!(normalize_project_metadata(1, "Renamed", Some(&"c".repeat(121))).is_err());
+    }
+
+    #[test]
+    fn invalid_project_metadata_is_rejected_before_database_access() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("metadata-validation-order");
+            let database_path = directory.join("missing.db");
+
+            let error = update_project_metadata(&database_path, 1, "   ", None)
+                .await
+                .unwrap_err();
+
+            assert_eq!(error, "Project name must be between 1 and 200 characters.",);
+            assert!(!database_path.exists());
+        });
+    }
+
+    #[test]
+    fn project_metadata_update_persists_the_normalized_pair() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("metadata-pair");
+            fs::create_dir_all(&directory).unwrap();
+            let database_path = directory.join("debrief.db");
+            create_test_database(&database_path)
+                .await
+                .close()
+                .await
+                .unwrap();
+
+            update_project_metadata(&database_path, 1, "  Atomic name  ", Some("  Example Co  "))
+                .await
+                .unwrap();
+
+            let mut verification = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(&database_path),
+            )
+            .await
+            .unwrap();
+            let project = sqlx::query("SELECT name, client FROM projects WHERE id = 1")
+                .fetch_one(&mut verification)
+                .await
+                .unwrap();
+            assert_eq!(project.get::<String, _>("name"), "Atomic name");
+            assert_eq!(
+                project.get::<Option<String>, _>("client").as_deref(),
+                Some("Example Co"),
+            );
+            verification.close().await.unwrap();
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn project_metadata_update_requires_an_existing_row() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("metadata-missing-row");
+            fs::create_dir_all(&directory).unwrap();
+            let database_path = directory.join("debrief.db");
+            create_test_database(&database_path)
+                .await
+                .close()
+                .await
+                .unwrap();
+
+            let error = update_project_metadata(&database_path, 999, "Missing", None)
+                .await
+                .unwrap_err();
+
+            assert_eq!(error, "The requested record no longer exists.");
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn revision_observer_is_stable_and_detects_external_commits() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("revision-external-writes");
+            fs::create_dir_all(&directory).unwrap();
+            let database_path = directory.join("debrief.db");
+            let mut writer = create_test_database(&database_path).await;
+            let mut observer = IndexRevisionObserver::default();
+
+            let initial = observer.revision(&database_path).await.unwrap();
+            assert_eq!(observer.revision(&database_path).await.unwrap(), initial);
+
+            sqlx::query("INSERT INTO projects (id, path, name) VALUES (2, '/tmp/two', 'Two')")
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            let after_insert = observer.revision(&database_path).await.unwrap();
+            assert_ne!(after_insert, initial);
+
+            sqlx::query("UPDATE projects SET name = 'Second' WHERE id = 2")
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            let after_update = observer.revision(&database_path).await.unwrap();
+            assert_ne!(after_update, after_insert);
+
+            sqlx::query("DELETE FROM projects WHERE id = 2")
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            let after_delete = observer.revision(&database_path).await.unwrap();
+            assert_ne!(after_delete, after_update);
+
+            writer.close().await.unwrap();
+            drop(observer);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn approved_app_writes_invalidate_the_revision_observer() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("revision-approved-writes");
+            fs::create_dir_all(&directory).unwrap();
+            let database_path = directory.join("debrief.db");
+            create_test_database(&database_path)
+                .await
+                .close()
+                .await
+                .unwrap();
+            let mut observer = IndexRevisionObserver::default();
+            let mut previous = observer.revision(&database_path).await.unwrap();
+
+            update_project_pinned(&database_path, 1, true)
+                .await
+                .unwrap();
+            previous = assert_revision_changed(&mut observer, &database_path, previous).await;
+            update_project_hidden(&database_path, 1, true)
+                .await
+                .unwrap();
+            previous = assert_revision_changed(&mut observer, &database_path, previous).await;
+            update_project_metadata(&database_path, 1, "Renamed", Some("Example Co"))
+                .await
+                .unwrap();
+            previous = assert_revision_changed(&mut observer, &database_path, previous).await;
+            update_summary_acknowledged(&database_path, 1, true)
+                .await
+                .unwrap();
+            let _ = assert_revision_changed(&mut observer, &database_path, previous).await;
+
+            drop(observer);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn revision_observer_is_read_only_missing_safe_and_generation_aware() {
+        tauri::async_runtime::block_on(async {
+            let directory = temp_directory("revision-safety");
+            fs::create_dir_all(&directory).unwrap();
+            let database_path = directory.join("missing.db");
+            let mut observer = IndexRevisionObserver::default();
+            assert!(observer.revision(&database_path).await.is_err());
+            assert!(!database_path.exists());
+
+            create_test_database(&database_path)
+                .await
+                .close()
+                .await
+                .unwrap();
+            let first = observer.revision(&database_path).await.unwrap();
+            let observed = observer.observed.as_mut().unwrap();
+            assert!(sqlx::query(
+                "INSERT INTO projects (id, path, name) VALUES (3, '/tmp/three', 'Three')"
+            )
+            .execute(&mut observed.connection)
+            .await
+            .is_err());
+
+            observer.disconnect();
+            let reconnected = observer.revision(&database_path).await.unwrap();
+            assert_ne!(token_generation(&first), token_generation(&reconnected));
+
+            let replacement = directory.join("replacement.db");
+            create_test_database(&replacement)
+                .await
+                .close()
+                .await
+                .unwrap();
+            fs::rename(&replacement, &database_path).unwrap();
+            let replaced = observer.revision(&database_path).await.unwrap();
+            assert_ne!(token_generation(&reconnected), token_generation(&replaced));
+
+            drop(observer);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
     fn whitelisted_writes_touch_only_approved_columns() {
         tauri::async_runtime::block_on(async {
             let directory = temp_directory("write-boundary");
@@ -1270,10 +1890,7 @@ mod tests {
             update_project_hidden(&database_path, 1, true)
                 .await
                 .unwrap();
-            update_project_client(&database_path, 1, Some("Example Co".to_owned()))
-                .await
-                .unwrap();
-            update_project_name(&database_path, 1, "Debrief G3")
+            update_project_metadata(&database_path, 1, "Debrief G3", Some("Example Co"))
                 .await
                 .unwrap();
             update_summary_acknowledged(&database_path, 1, true)
@@ -1328,13 +1945,64 @@ mod tests {
             .output()
             .expect("pbpaste must be available")
             .stdout;
-        copy_recap("# Recap — Debrief G3".to_owned()).unwrap();
+        tauri::async_runtime::block_on(copy_recap("# Recap — Debrief G3".to_owned())).unwrap();
         let observed = Command::new("/usr/bin/pbpaste")
             .output()
             .expect("pbpaste must be available")
             .stdout;
         write_clipboard(&original).expect("original clipboard must be restored");
         assert_eq!(observed, "# Recap — Debrief G3".as_bytes());
+    }
+
+    #[test]
+    fn launchctl_status_parser_matches_launchd_contract() {
+        let running_output = "\
+gui/501/com.tenten.debrief-daemon = {\n\
+\tactive count = 1\n\
+\ttype = LaunchAgent\n\
+\tstate = running\n\
+\tpid = 2687\n\
+\tlast exit code = (never exited)\n\
+\tendpoints = {\n\
+\t\tstate = active\n\
+\t}\n\
+}\n";
+        let running = parse_launchctl_status(running_output, true);
+        assert_eq!(running.label, DAEMON_LABEL);
+        assert!(running.installed);
+        assert!(running.running);
+        assert_eq!(running.pid, Some(2687));
+        assert_eq!(running.state.as_deref(), Some("running"));
+        assert_eq!(running.runtime_version, None);
+
+        let waiting_output = "\
+gui/501/com.tenten.debrief-daemon = {\n\
+\tstate = waiting\n\
+\tlast exit code = 0\n\
+\tendpoints = {\n\
+\t\tstate = active\n\
+\t}\n\
+}\n";
+        let waiting = parse_launchctl_status(waiting_output, true);
+        assert!(waiting.installed);
+        assert!(!waiting.running);
+        assert_eq!(waiting.pid, None);
+        assert_eq!(waiting.state.as_deref(), Some("waiting"));
+
+        let empty = parse_launchctl_status("", false);
+        assert!(!empty.installed);
+        assert!(!empty.running);
+        assert_eq!(empty.pid, None);
+        assert_eq!(empty.state, None);
+
+        // Missing plist + unloaded uid returns clean unloaded fallback without error.
+        let missing = temp_directory("missing-plist").join("com.tenten.debrief-daemon.plist");
+        let unloaded = query_launchd_daemon_status_at(&missing, "99999999");
+        assert_eq!(unloaded.label, DAEMON_LABEL);
+        assert!(!unloaded.installed);
+        assert!(!unloaded.running);
+        assert_eq!(unloaded.pid, None);
+        assert_eq!(unloaded.state, None);
     }
 
     #[test]
@@ -1353,5 +2021,45 @@ mod tests {
             .unwrap()
             .as_nanos();
         env::temp_dir().join(format!("debrief-{label}-{}-{nonce}", std::process::id(),))
+    }
+
+    async fn create_test_database(path: &std::path::Path) -> SqliteConnection {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../core/migrations/001_initial.sql"))
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, path, name, pinned, hidden)
+             VALUES (1, '/tmp/one', 'One', 0, 0)",
+        )
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO summaries (id, project_id, state_summary, acknowledged)
+             VALUES (1, 1, 'Summary', 0)",
+        )
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        connection
+    }
+
+    async fn assert_revision_changed(
+        observer: &mut IndexRevisionObserver,
+        path: &std::path::Path,
+        previous: String,
+    ) -> String {
+        let current = observer.revision(path).await.unwrap();
+        assert_ne!(current, previous);
+        current
+    }
+
+    fn token_generation(token: &str) -> &str {
+        token.split_once(':').unwrap().0
     }
 }

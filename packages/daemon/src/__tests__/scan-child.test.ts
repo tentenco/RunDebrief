@@ -53,6 +53,40 @@ process.stdout.write(JSON.stringify({
     });
   });
 
+  it("forwards exact target paths as separate arguments, including spaces", async () => {
+    const script = await fixtureScript(
+      `const expected = ["scan", "--target-source", "/tmp/older session.jsonl", "--target-source", "/tmp/second.jsonl"];
+if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(expected)) process.exit(9);
+process.stdout.write(JSON.stringify({
+  discoveredFiles: 2,
+  discoveredSourceBytes: 200,
+  metadataBytesRead: 100,
+  selectedFiles: 2,
+  selectedSourceBytes: 200,
+  deferredFiles: 0,
+  parsedFiles: 2,
+  unchangedFiles: 0,
+  skippedFiles: 0,
+  parsedBytes: 200,
+  projectCount: 1
+}) + "\\n");`,
+    );
+    const runner = new ChildScanRunner(
+      process.execPath,
+      script,
+      silentLogger(),
+    );
+
+    await expect(
+      runner.scan({
+        targetSourcePaths: [
+          "/tmp/older session.jsonl",
+          "/tmp/second.jsonl",
+        ],
+      }),
+    ).resolves.toMatchObject({ selectedFiles: 2 });
+  });
+
   it("bounds failed child output", async () => {
     const script = await fixtureScript(
       `process.stderr.write("failure ".repeat(20000));

@@ -1,8 +1,23 @@
-import type { Project } from "../types";
+import type { Project, Session } from "../types";
 import { presentSummaryState } from "./summary-presentation";
 
-export function buildRecap(project: Project): string {
-  const session = project.latestSession;
+export function selectRecapSession(
+  sessions: readonly Session[],
+): Session | null {
+  return (
+    sessions.find((session) => session.summary !== null) ??
+    sessions[0] ??
+    null
+  );
+}
+
+export function buildRecap(
+  project: Project,
+  sessions: readonly Session[] = project.latestSession
+    ? [project.latestSession]
+    : [],
+): string {
+  const session = selectRecapSession(sessions);
   const summary = session?.summary;
   const stateSummary = summary
     ? presentSummaryState(summary) ??
@@ -30,4 +45,11 @@ ${list(summary?.nextSteps)}
 ${list(summary?.keyFiles)}
 
 Continue from here. Verify the open items above before starting new work.`;
+}
+
+export function buildSessionRecap(
+  project: Project,
+  session: Session,
+): string {
+  return buildRecap(project, [session]);
 }

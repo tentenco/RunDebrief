@@ -6,10 +6,18 @@ import type {
   RuleExtraction,
   UsageExtraction,
 } from "../types.js";
+import {
+  abortReason,
+  normalizeTouchedFile,
+  throwIfAborted,
+} from "./shared.js";
+
+export { normalizeTouchedFile };
 
 export const MESSAGE_LIMIT = 20;
 const MAX_MESSAGE_LENGTH = 800;
 const READ_BUFFER_BYTES = 64 * 1024;
+const STREAM_HIGH_WATER_MARK = 256 * 1024;
 const MAX_JSONL_RECORD_BYTES = 16 * 1024 * 1024;
 
 export interface IncrementalRead {
@@ -19,6 +27,7 @@ export interface IncrementalRead {
 
 export interface IncrementalReadOptions {
   onRecord(record: unknown): void;
+  lineFilter?(line: Buffer): boolean;
   signal?: AbortSignal;
 }
 
@@ -119,9 +128,10 @@ export async function readIncrementalJsonl(
       start: effectiveOffset,
       end: stat.size - 1,
       autoClose: false,
-      highWaterMark: READ_BUFFER_BYTES,
+      highWaterMark: STREAM_HIGH_WATER_MARK,
       signal: options.signal,
     });
+    const lineFilter = options.lineFilter;
     let lineNumber = 0;
     let consumedBytes = 0;
     let pendingBytes = 0;
@@ -135,11 +145,10 @@ export async function readIncrementalJsonl(
           ? rawChunk
           : Buffer.from(rawChunk);
         let segmentStart = 0;
+        let newlineIndex: number;
 
-        for (let index = 0; index < chunk.length; index += 1) {
-          if (chunk[index] !== 0x0a) continue;
-
-          const segment = chunk.subarray(segmentStart, index);
+        while ((newlineIndex = chunk.indexOf(0x0a, segmentStart)) !== -1) {
+          const segment = chunk.subarray(segmentStart, newlineIndex);
           const lineBytes = pendingBytes + segment.length;
           if (
             discardingOversizedLine ||
@@ -156,7 +165,7 @@ export async function readIncrementalJsonl(
             pendingChunks = [];
             pendingBytes = 0;
             discardingOversizedLine = false;
-            segmentStart = index + 1;
+            segmentStart = newlineIndex + 1;
             continue;
           }
 
@@ -165,20 +174,24 @@ export async function readIncrementalJsonl(
               ? segment
               : Buffer.concat([...pendingChunks, segment], lineBytes);
           lineNumber += 1;
-          const failure = processJsonlLine(
-            line,
-            lineNumber,
-            sourcePath,
-            effectiveOffset,
-            logger,
-            options,
-          );
-          if (failure) return failure;
+          if (!lineFilter || lineFilter(line)) {
+            const failure = processJsonlLine(
+              line,
+              lineNumber,
+              sourcePath,
+              effectiveOffset,
+              logger,
+              options,
+            );
+            if (failure) return failure;
+          } else {
+            throwIfAborted(options.signal);
+          }
 
           consumedBytes += lineBytes + 1;
           pendingChunks = [];
           pendingBytes = 0;
-          segmentStart = index + 1;
+          segmentStart = newlineIndex + 1;
         }
 
         if (segmentStart < chunk.length) {
@@ -290,31 +303,6 @@ export function cleanMessageText(value: string): string {
   return value.replace(/\r\n?/g, "\n").trim().slice(0, MAX_MESSAGE_LENGTH);
 }
 
-export function normalizeTouchedFile(
-  value: string,
-  projectPath: string,
-): string | null {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.includes("\n") || trimmed.includes("\0")) return null;
-
-  const normalizedProject = projectPath.replace(/\/+$/, "");
-  if (trimmed.startsWith("/")) {
-    if (!trimmed.startsWith(`${normalizedProject}/`)) return null;
-    return trimmed.slice(normalizedProject.length + 1);
-  }
-
-  const relative = trimmed.replace(/^\.\//, "");
-  if (
-    relative === ".." ||
-    relative.startsWith("../") ||
-    relative.startsWith("~")
-  ) {
-    return null;
-  }
-
-  return relative || null;
-}
-
 export function extractionFromParts(
   messages: RuleExtraction["messages"],
   touchedFiles: Iterable<string>,
@@ -414,14 +402,4 @@ function logOversizedRecord(
     },
     "Skipping oversized JSONL record",
   );
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
-
-function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException("The scan was aborted", "AbortError");
 }

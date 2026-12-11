@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {
+  AntigravityAdapter,
   ClaudeCodeAdapter,
   CodexAdapter,
   createCoreLogger,
@@ -9,6 +10,9 @@ import {
   Scanner,
 } from "./index.js";
 
+const TARGET_SOURCE_OPTION = "--target-source";
+const MAX_TARGET_SOURCE_PATHS = 128;
+
 async function main(): Promise<void> {
   const command = process.argv[2];
   if (command !== "scan") {
@@ -16,6 +20,7 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  const targetSourcePaths = parseTargetSourcePaths(process.argv.slice(3));
 
   const paths = resolveRuntimePaths();
   const logger = createCoreLogger(paths.logDir);
@@ -32,11 +37,15 @@ async function main(): Promise<void> {
       [
         new ClaudeCodeAdapter(paths.claudeProjectsRoot, logger),
         new CodexAdapter(paths.codexSessionsRoot, logger),
+        new AntigravityAdapter(paths.antigravityConversationsRoot, logger),
       ],
       new GitAdapter(logger),
       logger,
     );
-    const metrics = await scanner.scan({ signal: abortController.signal });
+    const metrics = await scanner.scan({
+      signal: abortController.signal,
+      targetSourcePaths,
+    });
     process.stdout.write(`${JSON.stringify(metrics)}\n`);
   } catch (error) {
     if (abortController.signal.aborted) {
@@ -56,6 +65,25 @@ async function main(): Promise<void> {
     process.removeListener("SIGINT", handleInterrupt);
     db.close();
   }
+}
+
+function parseTargetSourcePaths(args: string[]): string[] {
+  const targets: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] !== TARGET_SOURCE_OPTION) continue;
+    const value = args[index + 1];
+    if (!value?.trim() || value.startsWith("--")) {
+      throw new Error(`${TARGET_SOURCE_OPTION} requires a value`);
+    }
+    targets.push(value);
+    if (targets.length > MAX_TARGET_SOURCE_PATHS) {
+      throw new Error(
+        `A scan accepts at most ${MAX_TARGET_SOURCE_PATHS} exact target sources`,
+      );
+    }
+    index += 1;
+  }
+  return targets;
 }
 
 await main();

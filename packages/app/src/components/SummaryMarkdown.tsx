@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { memo, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   presentSummaryState,
@@ -10,11 +10,13 @@ import { MarkdownContent } from "./MarkdownContent";
 interface SummaryMarkdownProps {
   summary: Summary;
   className?: string;
+  onOpenExternalLink?(url: string): void;
 }
 
-export function SummaryMarkdown({
+export const SummaryMarkdown = memo(function SummaryMarkdown({
   summary,
   className,
+  onOpenExternalLink,
 }: SummaryMarkdownProps) {
   const { t } = useTranslation();
   const contentId = useId();
@@ -43,6 +45,7 @@ export function SummaryMarkdown({
       >
         <MarkdownContent
           codeActionsEnabled={!collapsible || expanded}
+          onOpenExternalLink={!collapsible || expanded ? onOpenExternalLink : undefined}
           className="summary-markdown"
           markdown={markdown}
         />
@@ -69,4 +72,4 @@ export function SummaryMarkdown({
       )}
     </div>
   );
-}
+});

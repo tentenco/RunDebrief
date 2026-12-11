@@ -10,7 +10,7 @@
 
 The open-source continuity layer for coding agents.
 
-**macOS alpha · Claude Code + Codex · Apache-2.0**
+**macOS alpha · Claude Code + Codex + Antigravity CLI · Apache-2.0**
 
 [Repository](https://github.com/tentenco/RunDebrief) · [Issues](https://github.com/tentenco/RunDebrief/issues) · [Security](https://github.com/tentenco/RunDebrief/security) · [Releases](https://github.com/tentenco/RunDebrief/releases)
 
@@ -34,7 +34,7 @@ It is not an editor, terminal, agent launcher, or remote-control bypass. Its job
 
 The current alpha is a macOS desktop app built with Tauri, React, TypeScript, Rust, and SQLite.
 
-- Discover local Claude Code and Codex histories without modifying them.
+- Discover local Claude Code, Codex, and Antigravity CLI histories without modifying them.
 - Organize runs by project, provider, recency, and detected runtime state.
 - Review summaries, blockers, next steps, key files, and usage evidence.
 - Inspect the latest original user and assistant turns behind a summary.
@@ -51,7 +51,7 @@ The current alpha is a macOS desktop app built with Tauri, React, TypeScript, Ru
 
 ## Privacy and network boundaries
 
-RunDebrief treats `~/.claude` and `~/.codex` as read-only source histories. Its incremental scanner stores a separate local SQLite index and does not rewrite source transcripts.
+RunDebrief treats `~/.claude`, `~/.codex`, and `~/.gemini/antigravity-cli/conversations` as read-only source histories. Its incremental scanner stores a separate local SQLite index and does not rewrite source transcripts.
 
 AI summarization is an explicit network boundary. When `gatewayUrl` and a model are configured in `~/.debrief/config.json`, selected run content can be sent to that user-configured OpenAI-compatible gateway. With no gateway configured, ended sessions use a deterministic local fallback and no summary request is made.
 
@@ -63,7 +63,7 @@ RunDebrief has no silent analytics or hosted synchronization in this alpha. Revi
 
 - macOS only; Windows and Linux builds have not shipped.
 - No signed or notarized public binary exists yet.
-- Claude Code and Codex are the only supported history adapters.
+- Claude Code, Codex, and Antigravity CLI (SQLite/protobuf, step format 0) are supported history adapters. Antigravity IDE history is separate and is not imported. Antigravity token counts remain unavailable unless supported source metadata is added.
 - The app UI supports English, Traditional Chinese, and Simplified Chinese; other UI languages are not included.
 - No iOS app, hosted sync, push notification, approval flow, or remote prompting exists yet.
 - Summaries can be incomplete or wrong; inspect source evidence, code, diffs, and tests.
@@ -118,7 +118,7 @@ Without `gatewayUrl`, RunDebrief does not make an AI summary request and uses it
 ## Architecture
 
 ```text
-~/.claude + ~/.codex (read-only)
+~/.claude + ~/.codex + ~/.gemini/antigravity-cli/conversations (read-only)
               │
               ▼
       adapters + incremental scanner
@@ -176,3 +176,18 @@ RunDebrief is an open-source product experiment by [Tenten](https://tenten.co/) 
 ## License
 
 Source code is licensed under the [Apache License 2.0](./LICENSE). It permits commercial use and modification and includes an explicit patent grant. The license does not grant rights to imply endorsement or use Tenten project marks beyond reasonable attribution; see [TRADEMARKS.md](./TRADEMARKS.md).
+
+### Antigravity CLI history
+
+The scanner imports CLI conversation databases from
+`~/.gemini/antigravity-cli/conversations/*.db`, including existing conversations,
+and watches both database and WAL updates. Set `DEBRIEF_ANTIGRAVITY_ROOT` to
+override the conversation directory in isolated development/tests. Original
+user inputs and agent answers appear in the project session history and support
+exact copying and earlier-page loading. Reasoning and tool notifications are
+excluded from those message fields.
+
+Core migration `002_antigravity.sql` expands the existing tool constraints while
+preserving session IDs, summaries, usage rows, and project settings. Back up the
+Debrief index before updating an existing installation. CLI sources themselves
+are read with read-only database connections; they are never migrated.

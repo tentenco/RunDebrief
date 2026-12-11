@@ -16,6 +16,12 @@ test("keyboard map, focus restoration, and VoiceOver labels are complete", async
   const sidebar = page.getByRole("complementary", { name: "專案導覽" });
   await expect(sidebar).toBeVisible();
   await expect(
+    page.getByRole("button", { name: "隱藏側邊欄" }),
+  ).toHaveCount(1);
+  const expandedToggleBounds = await page
+    .getByRole("button", { name: "隱藏側邊欄" })
+    .boundingBox();
+  await expect(
     page.getByRole("searchbox", { name: "搜尋專案、分支與摘要" }),
   ).toBeVisible();
   await expect(
@@ -28,9 +34,15 @@ test("keyboard map, focus restoration, and VoiceOver labels are complete", async
   await expect(sidebar).toBeHidden();
   await expect(
     page.getByRole("button", { name: "顯示側邊欄" }),
-  ).toBeVisible();
+  ).toHaveCount(1);
+  expect(
+    await page.getByRole("button", { name: "顯示側邊欄" }).boundingBox(),
+  ).toEqual(expandedToggleBounds);
   await page.keyboard.press("Meta+Shift+s");
   await expect(sidebar).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "隱藏側邊欄" }),
+  ).toHaveCount(1);
 
   await page.keyboard.press("Meta+f");
   await expect(
@@ -64,7 +76,7 @@ test("keyboard map, focus restoration, and VoiceOver labels are complete", async
   );
 
   await page.keyboard.press("Meta+Enter");
-  await expect(page.locator(".notice-toast")).toContainText("recap 已複製");
+  await expect(page.locator(".action-notice")).toContainText("交接摘要已複製");
   await page.keyboard.press("Escape");
   await expect(detail).toBeHidden();
   await expect(cards.nth(1)).toBeFocused();
@@ -79,7 +91,7 @@ test("keyboard map, focus restoration, and VoiceOver labels are complete", async
     await page.locator('[aria-label^="專案狀態："]').count(),
   ).toBeGreaterThan(0);
   await expect(page.locator(".status-badge").first()).toContainText(
-    /Needs Attention|Running|Idle|Stale/,
+    /需處理|執行中|閒置|久未更新/,
   );
 });
 
@@ -140,10 +152,10 @@ test("command palette and source evidence are keyboard and axe accessible", asyn
       page.getByRole("heading", { name: "資料來源" }),
     ).toBeVisible();
     await expect(
-      page.getByText("Dashboard 無獨立 health signal · 選用"),
+      page.getByText("工作台無獨立健康訊號 · 選用"),
     ).toBeVisible();
     await expect(
-      page.getByText(/不可用時使用 canonical raw JSONL/),
+      page.getByText(/不可用時改用原始 JSONL/),
     ).toBeVisible();
     await assertAccessible(page);
     await page.screenshot({
@@ -163,25 +175,24 @@ test("original turn log disclosure remains keyboard and axe accessible", async (
   await page.goto("/?locale=zh-Hant&theme=light");
   await page
     .getByTestId("project-card-1")
-    .getByRole("button", { name: /debrief, Running/ })
+    .getByRole("button", { name: /debrief, 執行中/ })
     .click();
   const detail = page.getByRole("dialog", {
     name: "debrief session 詳情",
   });
   const turnLog = detail.locator("details.turn-log").first();
   const turnLogSummary = turnLog.locator(":scope > summary");
-  await expect(turnLog).not.toHaveAttribute("open");
-  await expect(detail.getByText("User prompt").first()).toBeHidden();
+  await expect(turnLog).toHaveAttribute("open");
+  await expect(turnLog.locator(".turn-log-prompt").first()).toBeVisible();
   await turnLogSummary.focus();
   await expect(turnLogSummary).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(turnLog).toHaveAttribute("open");
-  await page.keyboard.press("Enter");
   await expect(turnLog).not.toHaveAttribute("open");
+  await expect(turnLog.locator(".turn-log-prompt").first()).toBeHidden();
   await page.keyboard.press("Enter");
   await expect(turnLog).toHaveAttribute("open");
-  await expect(detail.getByText("User prompt").first()).toBeVisible();
-  const responseDisclosure = turnLog.locator("details.turn-response").first();
+  await expect(turnLog.locator(".turn-log-prompt").first()).toBeVisible();
+  const responseDisclosure = turnLog.locator("li[value='1'] details.turn-response");
   const disclosure = responseDisclosure.locator(":scope > summary");
   const responseText = responseDisclosure.getByText(
     "已讀取目前狀態並完成安全範圍內的更新；下一步是執行對應 gate。",
@@ -200,25 +211,24 @@ test("original turn log disclosure remains keyboard and axe accessible", async (
 });
 
 for (const theme of ["light", "dark"] as const) {
-  test(`Markdown turn content is structured and highlighted in ${theme} mode`, async ({
+  test(`Original Markdown input remains literal in ${theme} mode`, async ({
     page,
   }) => {
     await page.goto(`/?locale=zh-Hant&theme=${theme}`);
     await page
       .getByTestId("project-card-1")
-      .getByRole("button", { name: /debrief, Running/ })
+      .getByRole("button", { name: /debrief, 執行中/ })
       .click();
     const detail = page.getByRole("dialog", {
       name: "debrief session 詳情",
     });
     const turnLog = detail.locator("details.turn-log").first();
-    await turnLog.locator(":scope > summary").click();
-
-    await expect(
-      detail.getByRole("heading", { name: "Release checklist" }),
-    ).toBeVisible();
-    await expect(detail.getByRole("table")).toBeVisible();
-    await expect(detail.locator(".hljs-keyword")).toHaveText("const");
+    await expect(turnLog).toHaveAttribute("open", "");
+    const rawInput = turnLog.locator("li[value='2'] .turn-log-prompt");
+    await expect(rawInput).toContainText("# Release checklist");
+    await expect(rawInput).toContainText("| Check | State |");
+    await expect(rawInput).toContainText("```ts\nconst ready = true;\n```");
+    await expect(rawInput.locator("table, h1, .hljs-keyword")).toHaveCount(0);
     await assertAccessible(page, ".detail-panel");
   });
 }

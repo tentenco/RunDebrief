@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "prepare:daemon-runtime": "pnpm --dir ../.. --filter @debrief/daemon build:runtime",
     "test": "vitest run",
+    "test:performance": "NODE_NO_WARNINGS=1 node --experimental-strip-types scripts/benchmark-dashboard-read.mjs",
     "test:smoke": "playwright test",
     "audit:tokens": "node scripts/audit-style-tokens.mjs",
     "tauri": "tauri"

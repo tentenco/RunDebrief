@@ -8,48 +8,49 @@ export class GitAdapter {
   constructor(private readonly logger: CoreLogger) {}
 
   async inspect(projectPath: string): Promise<GitSnapshot | null> {
-    try {
-      const inside = await this.git(projectPath, [
-        "rev-parse",
-        "--is-inside-work-tree",
-      ]);
-      if (inside.trim() !== "true") return null;
+    const [statusResult, commitResult] = await Promise.allSettled([
+      this.git(projectPath, ["status", "--porcelain=v2", "--branch"]),
+      this.git(projectPath, ["log", "-1", "--format=%s%x00%cI"]),
+    ]);
 
-      const [branchResult, statusResult, commitResult] =
-        await Promise.allSettled([
-          this.git(projectPath, ["branch", "--show-current"]),
-          this.git(projectPath, ["status", "--porcelain"]),
-          this.git(projectPath, ["log", "-1", "--format=%s%x00%cI"]),
-        ]);
-
-      const branch =
-        branchResult.status === "fulfilled"
-          ? branchResult.value.trim() || null
-          : null;
-      const dirty =
-        statusResult.status === "fulfilled" &&
-        statusResult.value.trim().length > 0;
-      let lastCommitSubject: string | null = null;
-      let lastCommitAt: string | null = null;
-
-      if (commitResult.status === "fulfilled") {
-        const [subject, committedAt] = commitResult.value.trim().split("\0");
-        lastCommitSubject = subject || null;
-        lastCommitAt = committedAt || null;
-      }
-
-      return { branch, dirty, lastCommitSubject, lastCommitAt };
-    } catch (error) {
+    if (statusResult.status !== "fulfilled") {
       this.logger.debug(
         {
           event: "non_git_project",
           projectPath,
-          reason: error instanceof Error ? error.message : String(error),
+          reason:
+            statusResult.reason instanceof Error
+              ? statusResult.reason.message
+              : String(statusResult.reason),
         },
         "Skipping Git metadata for non-repository",
       );
       return null;
     }
+
+    let branch: string | null = null;
+    let dirty = false;
+    for (const line of statusResult.value.split("\n")) {
+      if (!line) continue;
+      if (line.startsWith("# ")) {
+        if (line.startsWith("# branch.head ")) {
+          const head = line.slice("# branch.head ".length).trim();
+          branch = head && head !== "(detached)" ? head : null;
+        }
+        continue;
+      }
+      dirty = true;
+    }
+
+    let lastCommitSubject: string | null = null;
+    let lastCommitAt: string | null = null;
+    if (commitResult.status === "fulfilled") {
+      const [subject, committedAt] = commitResult.value.trim().split("\0");
+      lastCommitSubject = subject || null;
+      lastCommitAt = committedAt || null;
+    }
+
+    return { branch, dirty, lastCommitSubject, lastCommitAt };
   }
 
   private async git(cwd: string, args: string[]): Promise<string> {

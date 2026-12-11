@@ -22,6 +22,25 @@
 /docs/research/** export-ignore
 /docs/design-references export-ignore
 /docs/design-references/** export-ignore
+/docs/agent-harness export-ignore
+/docs/agent-harness/** export-ignore
+/competitor-profiles export-ignore
+/competitor-profiles/** export-ignore
+/reports export-ignore
+/reports/** export-ignore
 /docs/launch/LAUNCH_STRATEGY.md export-ignore
 /docs/launch/MESSAGING.md export-ignore
 /scripts/build-naming-ledger.mjs export-ignore
+
+# Codex's local executor context is private, like the Claude/agent context above.
+/.codex export-ignore
+/.codex/** export-ignore
+/CODEX.md export-ignore
+
+# Local screenshot redaction helper contains private identifiers by design.
+/packages/app/scripts/capture-public-screenshots.py export-ignore
+
+# Universal agent entry points for Antigravity and Grok are private, like AGENTS/CLAUDE/CODEX above.
+/GEMINI.md export-ignore
+/.grok export-ignore
+/.grok/** export-ignore

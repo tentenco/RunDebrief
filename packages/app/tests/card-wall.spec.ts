@@ -41,7 +41,7 @@ test("project workspace renders, sorts, edits, opens detail, and runs all action
     "正在 Warp 開啟 debrief 專案目錄",
   );
   await debrief.getByRole("group").locator(":scope > summary").click();
-  await debrief.getByRole("button", { name: "複製 recap" }).click();
+  await debrief.getByRole("button", { name: "複製交接摘要" }).click();
   await expect(page.getByRole("status")).toContainText("recap 已複製");
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
@@ -54,11 +54,11 @@ test("project workspace renders, sorts, edits, opens detail, and runs all action
     debrief.getByRole("button", { name: "已處理" }),
   ).toBeDisabled();
 
-  await debrief.getByRole("button", { name: "編輯名稱與 client" }).click();
+  await debrief.getByRole("button", { name: "編輯名稱與客戶" }).click();
   await debrief.getByRole("textbox", { name: "名稱", exact: true }).fill(
     "Debrief Desktop",
   );
-  await debrief.getByRole("textbox", { name: "Client" }).fill("Example Co");
+  await debrief.getByRole("textbox", { name: "客戶" }).fill("Example Co");
   await debrief.getByRole("button", { name: "儲存" }).click();
   await expect(page.getByTestId("project-card-1")).toContainText(
     "Debrief Desktop",
@@ -66,7 +66,7 @@ test("project workspace renders, sorts, edits, opens detail, and runs all action
 
   await page
     .getByTestId("project-card-1")
-    .getByRole("button", { name: /Debrief Desktop, Running/ })
+    .getByRole("button", { name: /Debrief Desktop, 執行中/ })
     .click();
   const detail = page.getByRole("dialog", {
     name: "Debrief Desktop session 詳情",
@@ -92,10 +92,10 @@ test("project workspace renders, sorts, edits, opens detail, and runs all action
   await expect(responseText).toBeVisible();
   await detail.getByRole("button", { name: "關閉詳情" }).click();
 
-  await page.getByRole("button", { name: /Hidden/ }).click();
+  await page.getByRole("button", { name: /已隱藏/ }).click();
   await page
     .getByTestId("project-card-6")
-    .getByRole("button", { name: /summary-worker, Idle/ })
+    .getByRole("button", { name: /summary-worker, 閒置/ })
     .click();
   await expect(
     page.getByRole("dialog", { name: "summary-worker session 詳情" }),

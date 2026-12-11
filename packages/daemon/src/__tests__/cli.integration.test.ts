@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { openDatabase } from "@debrief/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { LAUNCHD_LABEL } from "../launchd.js";
 import { NODE_RUNTIME_LICENSE_PATH } from "../runtime-package.js";
@@ -94,8 +95,132 @@ fi
       .split("\n");
     expect(calls).toHaveLength(6);
     expect(calls.every((call) => call.includes(LAUNCHD_LABEL))).toBe(true);
+  }, 15_000);
+
+  it("forwards an exact scan target path containing spaces", async () => {
+    const fixture = await createSessionFixture("debrief daemon cli target ");
+    const result = await execFileAsync(
+      path.resolve("node_modules/.bin/tsx"),
+      [
+        path.resolve("packages/daemon/src/cli.ts"),
+        "scan",
+        "--target-source",
+        fixture.olderPath,
+      ],
+      { env: fixture.env, encoding: "utf8" },
+    );
+
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      selectedFiles: 2,
+      deferredFiles: 0,
+    });
+    const db = openDatabase(fixture.dbPath);
+    expect(
+      db.prepare("SELECT source_path FROM sessions ORDER BY source_path").all(),
+    ).toEqual([
+      { source_path: fixture.newerPath },
+      { source_path: fixture.olderPath },
+    ]);
+    db.close();
+  });
+
+  it("rejects a missing or empty exact scan target value", async () => {
+    const fixture = await createSessionFixture("debrief-daemon-cli-invalid-");
+    const cli = path.resolve("packages/daemon/src/cli.ts");
+    const tsx = path.resolve("node_modules/.bin/tsx");
+
+    await expect(
+      execFileAsync(tsx, [cli, "scan", "--target-source"], {
+        env: fixture.env,
+        encoding: "utf8",
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("--target-source requires a value"),
+    });
+    await expect(
+      execFileAsync(tsx, [cli, "scan", "--target-source", ""], {
+        env: fixture.env,
+        encoding: "utf8",
+      }),
+    ).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("--target-source requires a value"),
+    });
   });
 });
+
+async function createSessionFixture(prefix: string): Promise<{
+  root: string;
+  dbPath: string;
+  olderPath: string;
+  newerPath: string;
+  env: NodeJS.ProcessEnv;
+}> {
+  const root = await temporaryDirectory(prefix);
+  temporaryDirectories.push(root);
+  const projectPath = path.join(root, "project");
+  const claudeRoot = path.join(root, "claude");
+  const codexRoot = path.join(root, "codex");
+  const olderPath = path.join(codexRoot, "older session.jsonl");
+  const newerPath = path.join(codexRoot, "newer.jsonl");
+  const dbPath = path.join(root, "debrief.db");
+  await fs.mkdir(projectPath);
+  await fs.mkdir(claudeRoot);
+  await fs.mkdir(codexRoot);
+  await fs.writeFile(
+    olderPath,
+    codexSession(projectPath, "Older outcome", "2026-01-01T00:00:00.000Z"),
+  );
+  await fs.writeFile(
+    newerPath,
+    codexSession(projectPath, "Newer outcome", "2026-01-02T00:00:00.000Z"),
+  );
+  await fs.utimes(
+    olderPath,
+    new Date("2026-01-01T00:00:00.000Z"),
+    new Date("2026-01-01T00:00:00.000Z"),
+  );
+  await fs.utimes(
+    newerPath,
+    new Date("2026-01-02T00:00:00.000Z"),
+    new Date("2026-01-02T00:00:00.000Z"),
+  );
+  return {
+    root,
+    dbPath,
+    olderPath,
+    newerPath,
+    env: {
+      ...process.env,
+      DEBRIEF_DB_PATH: dbPath,
+      DEBRIEF_LOG_DIR: path.join(root, "logs"),
+      DEBRIEF_CLAUDE_ROOT: claudeRoot,
+      DEBRIEF_CODEX_ROOT: codexRoot,
+      DEBRIEF_ANTIGRAVITY_ROOT: path.join(root, "antigravity"),
+    },
+  };
+}
+
+function codexSession(
+  projectPath: string,
+  outcome: string,
+  timestamp: string,
+): string {
+  return `${[
+    { timestamp, type: "session_meta", payload: { cwd: projectPath } },
+    {
+      timestamp,
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: outcome }],
+      },
+    },
+  ].map((record) => JSON.stringify(record)).join("\n")}\n`;
+}
 
 async function createRuntimeSource(root: string): Promise<string> {
   const source = path.join(root, "runtime-source");

@@ -8,6 +8,7 @@ export interface RuntimePaths {
   configPath: string;
   claudeProjectsRoot: string;
   codexSessionsRoot: string;
+  antigravityConversationsRoot: string;
 }
 
 export function resolveRuntimePaths(
@@ -27,5 +28,7 @@ export function resolveRuntimePaths(
       path.join(userHome, ".claude", "projects"),
     codexSessionsRoot:
       env.DEBRIEF_CODEX_ROOT ?? path.join(userHome, ".codex", "sessions"),
+    antigravityConversationsRoot:
+      env.DEBRIEF_ANTIGRAVITY_ROOT ?? path.join(userHome, ".gemini", "antigravity-cli", "conversations"),
   };
 }

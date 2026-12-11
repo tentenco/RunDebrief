@@ -1,6 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { RecoverySurface } from "./components/RecoverySurface";
+import { RenderErrorBoundary } from "./components/RenderErrorBoundary";
 import { reportRuntimeError } from "./data/runtime-diagnostics";
 import "./i18n";
 import "./styles.css";
@@ -25,6 +27,16 @@ window.addEventListener("unhandledrejection", (event) => {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <RenderErrorBoundary
+      resetKey="root"
+      renderFallback={() => (
+        <RecoverySurface
+          scope="root"
+          onRetry={() => window.location.reload()}
+        />
+      )}
+    >
+      <App />
+    </RenderErrorBoundary>
   </StrictMode>,
 );

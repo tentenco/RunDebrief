@@ -81,30 +81,97 @@ describe("translation resources", () => {
     );
   });
 
-  it("describes asynchronous native application opens as in progress", async () => {
+  it("localizes native application open notices in all three locales", async () => {
     await i18n.changeLanguage("en");
-    expect(
-      i18n.t("app.visualStudioCodeOpening", { project: "Debrief" }),
-    ).toBe("Opening Debrief in Visual Studio Code");
-    expect(i18n.t("app.warpOpening", { project: "Debrief" })).toBe(
-      "Opening the Debrief project directory in Warp",
+    expect(i18n.t("notices.visualStudioCode.success")).toBe(
+      "Visual Studio Code opened",
     );
+    expect(i18n.t("notices.warp.success")).toBe("Warp opened");
 
     await i18n.changeLanguage("zh-Hant");
-    expect(
-      i18n.t("app.visualStudioCodeOpening", { project: "Debrief" }),
-    ).toBe("正在 Visual Studio Code 開啟 Debrief");
-    expect(i18n.t("app.warpOpening", { project: "Debrief" })).toBe(
-      "正在 Warp 開啟 Debrief 專案目錄",
+    expect(i18n.t("notices.visualStudioCode.success")).toBe(
+      "Visual Studio Code 已開啟",
     );
+    expect(i18n.t("notices.warp.success")).toBe("Warp 已開啟");
 
     await i18n.changeLanguage("zh-CN");
-    expect(
-      i18n.t("app.visualStudioCodeOpening", { project: "Debrief" }),
-    ).toBe("正在 Visual Studio Code 打开 Debrief");
-    expect(i18n.t("app.warpOpening", { project: "Debrief" })).toBe(
-      "正在 Warp 打开 Debrief 项目目录",
+    expect(i18n.t("notices.visualStudioCode.success")).toBe(
+      "Visual Studio Code 已打开",
     );
+    expect(i18n.t("notices.warp.success")).toBe("Warp 已打开");
+  });
+
+  it("localizes exact-session recap states and accessible scope in all three locales", async () => {
+    const cases = [
+      {
+        locale: "en",
+        idle: "Copy session recap",
+        copying: "Copying session recap…",
+        scope: "Copy session recap for Jul 29, 2026, 8:00 PM, Codex",
+      },
+      {
+        locale: "zh-Hant",
+        idle: "複製 session 交接摘要",
+        copying: "正在複製 session 交接摘要…",
+        scope: "複製此 session 的交接摘要：2026年7月29日 晚上8:00，Codex",
+      },
+      {
+        locale: "zh-CN",
+        idle: "复制会话交接摘要",
+        copying: "正在复制会话交接摘要…",
+        scope: "复制此会话的交接摘要：2026年7月29日 20:00，Codex",
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      await i18n.changeLanguage(testCase.locale);
+      expect(i18n.t("detail.copySessionRecap")).toBe(testCase.idle);
+      expect(i18n.t("detail.copyingSessionRecap")).toBe(testCase.copying);
+      expect(
+        i18n.t("detail.copySessionRecapScope", {
+          date:
+            testCase.locale === "en"
+              ? "Jul 29, 2026, 8:00 PM"
+              : testCase.locale === "zh-Hant"
+                ? "2026年7月29日 晚上8:00"
+                : "2026年7月29日 20:00",
+          tool: "Codex",
+        }),
+      ).toBe(testCase.scope);
+    }
+    await i18n.changeLanguage("zh-Hant");
+  });
+
+  it("localizes privacy-safe filtered project counts in all three locales", async () => {
+    const cases = [
+      {
+        locale: "en",
+        zero: "Current filters show 0 projects",
+        one: "Current filters show 1 project",
+      },
+      {
+        locale: "zh-Hant",
+        zero: "目前篩選顯示 0 個專案",
+        one: "目前篩選顯示 1 個專案",
+      },
+      {
+        locale: "zh-CN",
+        zero: "当前筛选显示 0 个项目",
+        one: "当前筛选显示 1 个项目",
+      },
+    ] as const;
+    const rawPrivateQuery =
+      "RAW_QUERY_/Users/demo/Projects/private_phase-secret";
+
+    for (const testCase of cases) {
+      await i18n.changeLanguage(testCase.locale);
+      const zero = i18n.t("app.filteredProjectCountStatus", { count: 0 });
+      const one = i18n.t("app.filteredProjectCountStatus", { count: 1 });
+      expect(zero).toBe(testCase.zero);
+      expect(one).toBe(testCase.one);
+      expect(`${zero}${one}`).not.toContain(rawPrivateQuery);
+    }
+    await i18n.changeLanguage("zh-Hant");
   });
 
   it("uses singular and plural English leaves for every count-bearing phrase", async () => {
@@ -123,6 +190,14 @@ describe("translation resources", () => {
         ],
       ],
       ["app.projectCount", ["0 projects", "1 project", "2 projects"]],
+      [
+        "app.filteredProjectCountStatus",
+        [
+          "Current filters show 0 projects",
+          "Current filters show 1 project",
+          "Current filters show 2 projects",
+        ],
+      ],
       [
         "app.overviewRunning",
         [
@@ -165,6 +240,14 @@ describe("translation resources", () => {
       ],
       [
         "sources.codexDetail",
+        [
+          "Latest indexed session evidence for 0 projects",
+          "Latest indexed session evidence for 1 project",
+          "Latest indexed session evidence for 2 projects",
+        ],
+      ],
+      [
+        "sources.antigravityDetail",
         [
           "Latest indexed session evidence for 0 projects",
           "Latest indexed session evidence for 1 project",

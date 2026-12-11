@@ -28,6 +28,8 @@ interface DetailInspectorProps {
 interface DragOrigin {
   clientX: number;
   width: number;
+  pointerId: number;
+  target: HTMLDivElement;
 }
 
 export function DetailInspector({
@@ -36,7 +38,7 @@ export function DetailInspector({
 }: DetailInspectorProps) {
   const { t } = useTranslation();
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const [width, setWidth] = useState(() =>
+  const [preferredWidth, setPreferredWidth] = useState(() =>
     readDetailWidth(
       window.localStorage,
       window.innerWidth,
@@ -49,9 +51,15 @@ export function DetailInspector({
     () => detailWidthMaximum(viewportWidth, sidebarVisible),
     [sidebarVisible, viewportWidth],
   );
+  const width = useMemo(
+    () => clampDetailWidth(preferredWidth, viewportWidth, sidebarVisible),
+    [preferredWidth, sidebarVisible, viewportWidth],
+  );
   const setClampedWidth = useCallback(
     (nextWidth: number) => {
-      setWidth(clampDetailWidth(nextWidth, viewportWidth, sidebarVisible));
+      setPreferredWidth(
+        clampDetailWidth(nextWidth, viewportWidth, sidebarVisible),
+      );
     },
     [sidebarVisible, viewportWidth],
   );
@@ -63,14 +71,8 @@ export function DetailInspector({
   }, []);
 
   useEffect(() => {
-    setWidth((current) =>
-      clampDetailWidth(current, viewportWidth, sidebarVisible),
-    );
-  }, [sidebarVisible, viewportWidth]);
-
-  useEffect(() => {
-    writeDetailWidth(window.localStorage, width);
-  }, [width]);
+    writeDetailWidth(window.localStorage, preferredWidth);
+  }, [preferredWidth]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -81,17 +83,27 @@ export function DetailInspector({
       setClampedWidth(origin.width + origin.clientX - event.clientX);
     };
     const stopDragging = () => {
+      const origin = dragOrigin.current;
+      if (origin) {
+        try {
+          origin.target.releasePointerCapture?.(origin.pointerId);
+        } catch {
+          // Synthetic pointer events may not hold an active pointer capture.
+        }
+      }
       dragOrigin.current = null;
       setDragging(false);
     };
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", stopDragging);
     window.addEventListener("pointercancel", stopDragging);
+    window.addEventListener("blur", stopDragging);
     return () => {
       document.body.classList.remove("is-resizing-detail");
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", stopDragging);
       window.removeEventListener("pointercancel", stopDragging);
+      window.removeEventListener("blur", stopDragging);
     };
   }, [dragging, setClampedWidth]);
 
@@ -99,10 +111,17 @@ export function DetailInspector({
     if (event.button && event.button !== 0) return;
     event.preventDefault();
     event.currentTarget.focus();
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not provide a live pointer ID.
+    }
     document.body.classList.add("is-resizing-detail");
     dragOrigin.current = {
       clientX: event.clientX,
       width,
+      pointerId: event.pointerId,
+      target: event.currentTarget,
     };
     setDragging(true);
   };
@@ -121,8 +140,9 @@ export function DetailInspector({
   const resetWidth = () => setClampedWidth(DETAIL_WIDTH_DEFAULT);
 
   return (
-    <div
+    <aside
       className="detail-inspector"
+      aria-label={t("inspector.region")}
       data-resizing={dragging}
       style={
         {
@@ -146,6 +166,6 @@ export function DetailInspector({
         onPointerDown={onPointerDown}
       />
       {children}
-    </div>
+    </aside>
   );
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Summary } from "../types";
 import { SummaryMarkdown } from "./SummaryMarkdown";
 
@@ -121,4 +121,42 @@ describe("SummaryMarkdown", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/Internal scaffold/)).not.toBeInTheDocument();
   });
+});
+
+
+describe("summary reference continuity", () => {
+  it("opens visible safe references with their exact URL while retaining inert defaults", () => {
+    const open = vi.fn();
+    const markdown = "[Reference](https://example.com/path?q=one#evidence)";
+    const { rerender } = render(<SummaryMarkdown summary={summary(markdown)} onOpenExternalLink={open} />);
+    fireEvent.click(screen.getByRole("link", { name: /Reference/ }));
+    expect(open).toHaveBeenCalledWith("https://example.com/path?q=one#evidence");
+    rerender(<SummaryMarkdown summary={summary(markdown)} />);
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+  it("keeps long-preview references out of focus order until expanded, then restores collapse focus", () => {
+    const open = vi.fn();
+    render(<SummaryMarkdown summary={summary("Long evidence ".repeat(50) + "\n\n[Reference](https://example.com/evidence)")} onOpenExternalLink={open} />);
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: "顯示更多" });
+    fireEvent.click(toggle);
+    const link = screen.getByRole("link", { name: /Reference/ });
+    link.focus();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveFocus();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+  });
+});
+
+it("retains the renderer boundary for prohibited references, remote images and raw HTML", () => {
+  const open = vi.fn();
+  const { container } = render(<SummaryMarkdown onOpenExternalLink={open} summary={summary([
+    "[relative](/private)", "[credential](https://user:secret@example.com/)", "[custom](file:///private)", "[script](javascript:alert)",
+    "![remote](https://example.com/private.png)", "<script>window.UNSAFE=true</script><iframe src='https://example.com'></iframe>",
+  ].join(" "))} />);
+  const toggle = screen.queryByRole("button", { name: "顯示更多" });
+  if (toggle) fireEvent.click(toggle);
+  expect(container.querySelectorAll("a,img,script,iframe")).toHaveLength(0);
+  expect(open).not.toHaveBeenCalled();
 });

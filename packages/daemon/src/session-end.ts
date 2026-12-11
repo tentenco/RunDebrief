@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import type { MemoryWriter } from "./mem0.js";
-import type { GatewaySummarizer, SummaryInput } from "./summarizer.js";
+import type {
+  SummaryInput,
+  SummaryProvider,
+  SummaryResult,
+} from "./summarizer.js";
 import type {
   Clock,
   DaemonLogger,
@@ -10,6 +14,8 @@ import type {
 import { systemClock } from "./types.js";
 
 export const SESSION_QUIET_MS = 10 * 60 * 1_000;
+export const FALLBACK_RETRY_COOLDOWN_MS = 15 * 60 * 1_000;
+const PROCESS_OBSERVED_CONCURRENCY = 4;
 
 interface SessionContext extends SummaryInput {
   sessionId: number;
@@ -20,9 +26,19 @@ interface SessionContext extends SummaryInput {
 interface FinalSummaryRow {
   id: number;
   generated_at: string | null;
+  model: string | null;
+}
+
+interface FallbackRetryCandidate {
+  id: number;
+  session_id: number;
+  generated_at: string | null;
 }
 
 type PersistResult = "inserted" | "updated" | "covered";
+type RetryPersistResult = "degraded" | "summarized" | "stale";
+
+export type FallbackRetryResult = RetryPersistResult | "none";
 
 export type ProcessResult =
   | "not-quiet"
@@ -40,7 +56,7 @@ export class SessionEndProcessor {
   constructor(
     private readonly db: DebriefDatabase,
     private readonly liveStatus: LiveStatusProvider,
-    private readonly summarizer: GatewaySummarizer,
+    private readonly summarizer: SummaryProvider,
     private readonly memories: MemoryWriter,
     private readonly logger: DaemonLogger,
     private readonly clock: Clock = systemClock,
@@ -75,13 +91,14 @@ export class SessionEndProcessor {
          )
          SELECT ranked.source_path
          FROM ranked
+         LEFT JOIN (
+           SELECT DISTINCT session_id
+           FROM summaries
+           WHERE model <> 'rules-extraction'
+             AND session_id IS NOT NULL
+         ) done ON done.session_id = ranked.id
          WHERE ranked.project_rank = 1
-           AND NOT EXISTS (
-             SELECT 1
-             FROM summaries
-             WHERE summaries.session_id = ranked.id
-               AND summaries.model <> 'rules-extraction'
-           )
+           AND done.session_id IS NULL
          ORDER BY ranked.id DESC`,
       )
       .all() as Array<{ source_path: string }>;
@@ -132,7 +149,7 @@ export class SessionEndProcessor {
       return "not-quiet";
     }
 
-    const context = this.loadContext(sourcePath);
+    const context = this.loadContextBy("source_path", sourcePath);
     if (!context) return "not-scanned";
     if (this.liveStatus.isProjectLive(context.projectId)) return "live";
     if (isCovered(this.latestFinalSummary(context.sessionId), observed)) {
@@ -170,7 +187,7 @@ export class SessionEndProcessor {
         "Session summary stored",
       );
 
-      if (context.brainLinked) {
+      if (context.brainLinked && !result.degraded) {
         this.memories.writeOutcome({
           projectName: context.projectName,
           projectPath: context.projectPath,
@@ -186,33 +203,94 @@ export class SessionEndProcessor {
 
   async processAllObserved(): Promise<Map<string, ProcessResult>> {
     const results = new Map<string, ProcessResult>();
-    for (const [sourcePath, candidateObservedAt] of [
-      ...this.observedAt.entries(),
-    ]) {
-      try {
-        const result = await this.process(sourcePath);
-        results.set(sourcePath, result);
-        if (
-          isTerminal(result) &&
-          this.observedAt.get(sourcePath) === candidateObservedAt
-        ) {
-          this.observedAt.delete(sourcePath);
+    const entries = [...this.observedAt.entries()];
+    if (entries.length === 0) return results;
+
+    let nextIndex = 0;
+    const workerCount = Math.min(PROCESS_OBSERVED_CONCURRENCY, entries.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= entries.length) return;
+          const [sourcePath, candidateObservedAt] = entries[index]!;
+          try {
+            const result = await this.process(sourcePath);
+            results.set(sourcePath, result);
+            if (
+              isTerminal(result) &&
+              this.observedAt.get(sourcePath) === candidateObservedAt
+            ) {
+              this.observedAt.delete(sourcePath);
+            }
+          } catch (error) {
+            this.logger.error(
+              {
+                event: "session_summary_failed",
+                sourcePath,
+                reason: error instanceof Error ? error.message : String(error),
+              },
+              "Session summary failed; daemon will continue",
+            );
+          }
         }
-      } catch (error) {
-        this.logger.error(
-          {
-            event: "session_summary_failed",
-            sourcePath,
-            reason: error instanceof Error ? error.message : String(error),
-          },
-          "Session summary failed; daemon will continue",
-        );
-      }
-    }
+      }),
+    );
     return results;
   }
 
-  private loadContext(sourcePath: string): SessionContext | null {
+  async processDueFallbacks(): Promise<FallbackRetryResult> {
+    const now = this.clock.now().getTime();
+    const candidates = this.latestFallbackCandidates();
+    for (const candidate of candidates) {
+      if (!isFallbackDue(candidate.generated_at, now)) continue;
+      if (this.inFlight.has(candidate.session_id)) continue;
+      const context = this.loadContextBy("id", candidate.session_id);
+      if (!context) continue;
+      if (this.liveStatus.isProjectLive(context.projectId)) continue;
+
+      this.inFlight.add(context.sessionId);
+      try {
+        const result = await this.summarizer.summarize(context);
+        const persisted = this.persistFallbackRetry(
+          context,
+          candidate,
+          result,
+          this.clock.now().toISOString(),
+        );
+        if (persisted === "stale") return "stale";
+
+        this.logger.info(
+          {
+            event: "fallback_retry_stored",
+            sessionId: context.sessionId,
+            projectId: context.projectId,
+            model: result.model,
+            degraded: result.degraded,
+          },
+          "Fallback retry stored",
+        );
+        if (persisted === "summarized" && context.brainLinked) {
+          this.memories.writeOutcome({
+            projectName: context.projectName,
+            projectPath: context.projectPath,
+            sessionId: context.sessionId,
+            stateSummary: result.summary.state_summary,
+          });
+        }
+        return persisted;
+      } finally {
+        this.inFlight.delete(context.sessionId);
+      }
+    }
+    return "none";
+  }
+
+  private loadContextBy(
+    column: "source_path" | "id",
+    value: string | number,
+  ): SessionContext | null {
     const row = this.db
       .prepare(
         `SELECT
@@ -232,15 +310,15 @@ export class SessionEndProcessor {
          JOIN summaries
            ON summaries.session_id = sessions.id
           AND summaries.model = 'rules-extraction'
-         WHERE sessions.source_path = ?
+         WHERE sessions.${column} = ?
          ORDER BY summaries.id DESC
          LIMIT 1`,
       )
-      .get(sourcePath) as
+      .get(value) as
       | {
           session_id: number;
           project_id: number;
-          tool: "claude-code" | "codex";
+          tool: "claude-code" | "codex" | "antigravity";
           started_at: string | null;
           ended_at: string | null;
           git_branch: string | null;
@@ -268,10 +346,34 @@ export class SessionEndProcessor {
     };
   }
 
+  private latestFallbackCandidates(): FallbackRetryCandidate[] {
+    return this.db
+      .prepare(
+        `WITH ranked_finals AS (
+           SELECT
+             id,
+             session_id,
+             generated_at,
+             model,
+             ROW_NUMBER() OVER (
+               PARTITION BY session_id
+               ORDER BY COALESCE(generated_at, '') DESC, id DESC
+             ) AS summary_rank
+           FROM summaries
+           WHERE model <> 'rules-extraction'
+         )
+         SELECT id, session_id, generated_at
+         FROM ranked_finals
+         WHERE summary_rank = 1 AND model = 'rules-fallback'
+         ORDER BY COALESCE(generated_at, '') ASC, id ASC`,
+      )
+      .all() as FallbackRetryCandidate[];
+  }
+
   private latestFinalSummary(sessionId: number): FinalSummaryRow | undefined {
     return this.db
       .prepare(
-        `SELECT id, generated_at
+        `SELECT id, generated_at, model
          FROM summaries
          WHERE session_id = ? AND model <> 'rules-extraction'
          ORDER BY generated_at DESC, id DESC
@@ -282,44 +384,16 @@ export class SessionEndProcessor {
 
   private persistFinal(
     context: SessionContext,
-    result: Awaited<ReturnType<GatewaySummarizer["summarize"]>>,
+    result: SummaryResult,
     observedAt: number,
     generatedAt: string,
   ): PersistResult {
     const persist = this.db.transaction((): PersistResult => {
       const existing = this.latestFinalSummary(context.sessionId);
       if (isCovered(existing, observedAt)) return "covered";
-      const summary = result.summary;
-      const values = [
-        context.projectId,
-        generatedAt,
-        result.model,
-        summary.state_summary,
-        JSON.stringify(summary.open_items),
-        JSON.stringify(summary.next_steps),
-        JSON.stringify(summary.decisions),
-        JSON.stringify(summary.key_files),
-        summary.blocked ? 1 : 0,
-        summary.blocked_reason,
-      ];
+      const values = summaryColumnValues(context, result, generatedAt);
       if (existing) {
-        this.db
-          .prepare(
-            `UPDATE summaries SET
-               project_id = ?,
-               generated_at = ?,
-               model = ?,
-               state_summary = ?,
-               open_items = ?,
-               next_steps = ?,
-               decisions = ?,
-               key_files = ?,
-               blocked = ?,
-               blocked_reason = ?,
-               acknowledged = 0
-             WHERE id = ?`,
-          )
-          .run(...values, existing.id);
+        this.updateFinalSummaryRow(existing.id, values);
         return "updated";
       }
       this.db
@@ -335,6 +409,80 @@ export class SessionEndProcessor {
     });
     return persist();
   }
+
+  private persistFallbackRetry(
+    context: SessionContext,
+    token: FallbackRetryCandidate,
+    result: SummaryResult,
+    generatedAt: string,
+  ): RetryPersistResult {
+    const persist = this.db.transaction((): RetryPersistResult => {
+      const existing = this.latestFinalSummary(context.sessionId);
+      if (
+        existing?.id !== token.id ||
+        existing.model !== "rules-fallback" ||
+        existing.generated_at !== token.generated_at
+      ) {
+        return "stale";
+      }
+      if (result.degraded) {
+        this.db
+          .prepare("UPDATE summaries SET generated_at = ? WHERE id = ?")
+          .run(generatedAt, existing.id);
+        return "degraded";
+      }
+
+      this.updateFinalSummaryRow(
+        existing.id,
+        summaryColumnValues(context, result, generatedAt),
+      );
+      return "summarized";
+    });
+    return persist();
+  }
+
+  private updateFinalSummaryRow(
+    summaryId: number,
+    values: Array<string | number | null>,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE summaries SET
+           project_id = ?,
+           generated_at = ?,
+           model = ?,
+           state_summary = ?,
+           open_items = ?,
+           next_steps = ?,
+           decisions = ?,
+           key_files = ?,
+           blocked = ?,
+           blocked_reason = ?,
+           acknowledged = 0
+         WHERE id = ?`,
+      )
+      .run(...values, summaryId);
+  }
+}
+
+function summaryColumnValues(
+  context: SessionContext,
+  result: SummaryResult,
+  generatedAt: string,
+): Array<string | number | null> {
+  const summary = result.summary;
+  return [
+    context.projectId,
+    generatedAt,
+    result.model,
+    summary.state_summary,
+    JSON.stringify(summary.open_items),
+    JSON.stringify(summary.next_steps),
+    JSON.stringify(summary.decisions),
+    JSON.stringify(summary.key_files),
+    summary.blocked ? 1 : 0,
+    summary.blocked_reason,
+  ];
 }
 
 function isCovered(
@@ -344,6 +492,12 @@ function isCovered(
   if (!finalSummary?.generated_at) return false;
   const generatedAt = Date.parse(finalSummary.generated_at);
   return Number.isFinite(generatedAt) && generatedAt >= observedAt;
+}
+
+function isFallbackDue(generatedAt: string | null, now: number): boolean {
+  if (!generatedAt) return true;
+  const timestamp = Date.parse(generatedAt);
+  return !Number.isFinite(timestamp) || now - timestamp >= FALLBACK_RETRY_COOLDOWN_MS;
 }
 
 function isTerminal(result: ProcessResult): boolean {

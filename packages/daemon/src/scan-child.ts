@@ -4,6 +4,7 @@ import type { DaemonLogger } from "./types.js";
 
 const OUTPUT_LIMIT_BYTES = 64 * 1024;
 const KILL_GRACE_MS = 5_000;
+const TARGET_SOURCE_OPTION = "--target-source";
 
 export type SpawnChild = typeof spawn;
 
@@ -21,7 +22,15 @@ export class ChildScanRunner {
     if (options.signal?.aborted) throw abortReason(options.signal);
     const child = this.spawnChild(
       this.nodeExecutablePath,
-      [...this.nodeArguments, this.cliEntryPath, "scan"],
+      [
+        ...this.nodeArguments,
+        this.cliEntryPath,
+        "scan",
+        ...(options.targetSourcePaths ?? []).flatMap((sourcePath) => [
+          TARGET_SOURCE_OPTION,
+          sourcePath,
+        ]),
+      ],
       {
         env: process.env,
         stdio: ["ignore", "pipe", "pipe"],

@@ -4,6 +4,7 @@ import {
 } from "@debrief/core";
 import { DebriefDaemon } from "./daemon.js";
 import { loadDaemonConfig } from "./config.js";
+import type { DaemonConfig } from "./config.js";
 import { LiveProcessDetector } from "./live-detection.js";
 import { createDaemonLogger } from "./logger.js";
 import { Mem0Writer } from "./mem0.js";
@@ -29,7 +30,10 @@ export async function runDaemon(options: RunDaemonOptions): Promise<void> {
     options.nodeArguments,
   );
   const liveStatus = new LiveProcessDetector(db, logger);
-  const summarizer = new GatewaySummarizer(config, logger);
+  const summarizer = new GatewaySummarizer(
+    createReloadingConfigProvider(paths.configPath, config, logger),
+    logger,
+  );
   const memories = new Mem0Writer(
     config.mem0Url,
     config.mem0Key,
@@ -49,6 +53,7 @@ export async function runDaemon(options: RunDaemonOptions): Promise<void> {
     {
       claudeProjectsRoot: paths.claudeProjectsRoot,
       codexSessionsRoot: paths.codexSessionsRoot,
+      antigravityConversationsRoot: paths.antigravityConversationsRoot,
     },
     (sourcePath, observedAt) => daemon?.noteSessionObserved(sourcePath, observedAt),
     (sourcePath) => daemon?.noteSessionRemoved(sourcePath),
@@ -94,4 +99,27 @@ export async function runDaemon(options: RunDaemonOptions): Promise<void> {
     }
     throw error;
   }
+}
+
+export function createReloadingConfigProvider(
+  configPath: string,
+  initialConfig: DaemonConfig,
+  logger: ReturnType<typeof createDaemonLogger>,
+  loader: typeof loadDaemonConfig = loadDaemonConfig,
+): () => Promise<DaemonConfig> {
+  let lastKnownConfig = initialConfig;
+  return async () => {
+    try {
+      lastKnownConfig = await loader(configPath);
+    } catch (error) {
+      logger.warn(
+        {
+          event: "daemon_config_reload_failed",
+          reason: error instanceof Error ? error.message : String(error),
+        },
+        "Keeping last known daemon config after reload failure",
+      );
+    }
+    return lastKnownConfig;
+  };
 }

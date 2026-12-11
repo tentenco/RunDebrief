@@ -6,6 +6,7 @@ export default defineConfig({
   tsconfig: "./tsconfig.playwright.json",
   testDir: "./tests",
   fullyParallel: false,
+  workers: 1,
   retries: 0,
   reporter: "line",
   use: {

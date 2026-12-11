@@ -6,6 +6,32 @@ import type { DaemonLogger, LiveStatusProvider } from "../types.js";
 import type { SessionFileWatcher } from "../watcher.js";
 
 describe("DebriefDaemon lifecycle", () => {
+  it("dispatches fallback recovery exactly once per daemon cycle", async () => {
+    let fallbackCycles = 0;
+    const processor = {
+      seedLatestUnsummarized: async () => 0,
+      processAllObserved: async () => new Map(),
+      async processDueFallbacks() {
+        fallbackCycles += 1;
+        return "none";
+      },
+    } as unknown as SessionEndProcessor;
+    const daemon = new DebriefDaemon(
+      { scan: async () => emptyMetrics() },
+      { poll: async () => [], isProjectLive: () => false },
+      processor,
+      { start() {}, async close() {} } as unknown as SessionFileWatcher,
+      silentDaemonLogger(),
+      60_000,
+    );
+
+    await daemon.start();
+    await daemon.runCycle();
+    await daemon.stop();
+
+    expect(fallbackCycles).toBe(2);
+  });
+
   it("aborts an in-flight scan before waiting for shutdown", async () => {
     let scanSignal: AbortSignal | undefined;
     let scanStarted!: () => void;
@@ -35,6 +61,7 @@ describe("DebriefDaemon lifecycle", () => {
     const processor = {
       seedLatestUnsummarized: async () => 0,
       processAllObserved: async () => new Map(),
+      processDueFallbacks: async () => "none",
     } as unknown as SessionEndProcessor;
     const live: LiveStatusProvider = {
       poll: async () => [],
@@ -59,17 +86,20 @@ describe("DebriefDaemon lifecycle", () => {
     expect(watcherClosed).toBe(true);
   });
 
-  it("keeps a watcher event queued when it arrives during a child scan", async () => {
+  it("keeps a same-source watcher event queued when it arrives during a child scan", async () => {
     let releaseFirst!: () => void;
     let firstStarted!: () => void;
     const started = new Promise<void>((resolve) => {
       firstStarted = resolve;
     });
     let scans = 0;
+    const scanTargets: string[][] = [];
+    const sourcePath = "/tmp/new-session.jsonl";
     const scanner = {
-      async scan() {
+      async scan(options: { targetSourcePaths?: readonly string[] } = {}) {
         scans += 1;
-        if (scans !== 1) return emptyMetrics();
+        scanTargets.push([...(options.targetSourcePaths ?? [])]);
+        if (scans !== 2) return emptyMetrics();
         firstStarted();
         await new Promise<void>((resolve) => {
           releaseFirst = resolve;
@@ -79,33 +109,64 @@ describe("DebriefDaemon lifecycle", () => {
     };
     const daemon = testDaemon(scanner);
 
-    const starting = daemon.start();
+    await daemon.start();
+    daemon.noteSessionObserved(sourcePath, new Date());
+    const scanning = daemon.runCycle();
     await started;
-    daemon.noteSessionObserved("/tmp/new-session.jsonl", new Date());
+    daemon.noteSessionObserved(sourcePath, new Date(Date.now() + 1));
     releaseFirst();
-    await starting;
+    await scanning;
     await daemon.runCycle();
     await daemon.stop();
 
-    expect(scans).toBe(2);
+    expect(scans).toBe(3);
+    expect(scanTargets).toEqual([[], [sourcePath], [sourcePath]]);
   });
 
-  it("requeues a failed child scan for the next cycle", async () => {
+  it("retains exact targets after failure and clears them after success", async () => {
     let scans = 0;
+    const scanTargets: string[][] = [];
+    const sourcePath = "/tmp/retry-session.jsonl";
     const scanner = {
-      async scan() {
+      async scan(options: { targetSourcePaths?: readonly string[] } = {}) {
         scans += 1;
-        if (scans === 1) throw new Error("fixture child failed");
+        scanTargets.push([...(options.targetSourcePaths ?? [])]);
+        if (scans === 2) throw new Error("fixture child failed");
         return emptyMetrics();
       },
     };
     const daemon = testDaemon(scanner);
 
     await daemon.start();
+    daemon.noteSessionObserved(sourcePath, new Date());
+    await daemon.runCycle();
+    await daemon.runCycle();
     await daemon.runCycle();
     await daemon.stop();
 
-    expect(scans).toBe(2);
+    expect(scanTargets).toEqual([[], [sourcePath], [sourcePath]]);
+  });
+
+  it("clears pending target intent when a source is removed", async () => {
+    const scanTargets: string[][] = [];
+    const forgotten: string[] = [];
+    const scanner = {
+      async scan(options: { targetSourcePaths?: readonly string[] } = {}) {
+        scanTargets.push([...(options.targetSourcePaths ?? [])]);
+        return emptyMetrics();
+      },
+    };
+    const daemon = testDaemon(scanner, forgotten);
+    const sourcePath = "/tmp/removed-session.jsonl";
+
+    await daemon.start();
+    daemon.noteSessionObserved(sourcePath, new Date());
+    daemon.noteSessionRemoved(sourcePath);
+    await daemon.runCycle();
+    await daemon.stop();
+
+    expect(scanTargets).toEqual([[], []]);
+    expect(forgotten).toEqual([sourcePath]);
   });
 });
 
@@ -119,13 +180,19 @@ function silentDaemonLogger(): DaemonLogger {
 }
 
 function testDaemon(scanner: {
-  scan(options?: { signal?: AbortSignal }): Promise<ScanMetrics>;
-}): DebriefDaemon {
+  scan(options?: {
+    signal?: AbortSignal;
+    targetSourcePaths?: readonly string[];
+  }): Promise<ScanMetrics>;
+}, forgotten: string[] = []): DebriefDaemon {
   const processor = {
     observe() {},
-    forget() {},
+    forget(sourcePath: string) {
+      forgotten.push(sourcePath);
+    },
     seedLatestUnsummarized: async () => 0,
     processAllObserved: async () => new Map(),
+    processDueFallbacks: async () => "none",
   } as unknown as SessionEndProcessor;
   const live: LiveStatusProvider = {
     poll: async () => [],

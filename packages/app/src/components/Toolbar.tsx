@@ -37,9 +37,33 @@ export function Toolbar({
   const { t } = useTranslation();
   return (
     <header className="toolbar window-toolbar">
-      <div className="toolbar-identity" aria-label="Debrief">
-        <AppMark decorative />
-        <strong>Debrief</strong>
+      <div className="toolbar-leading">
+        <div className="toolbar-identity" aria-label="Debrief">
+          <AppMark decorative />
+          <strong>Debrief</strong>
+        </div>
+        <button
+          className="icon-button toolbar-sidebar-toggle"
+          type="button"
+          aria-label={
+            sidebarVisible
+              ? t("toolbar.hideSidebar")
+              : t("toolbar.showSidebar")
+          }
+          aria-keyshortcuts="Meta+Shift+S"
+          title={
+            sidebarVisible
+              ? t("toolbar.hideSidebarHelp")
+              : t("toolbar.showSidebarHelp")
+          }
+          onClick={onToggleSidebar}
+        >
+          {sidebarVisible ? (
+            <PanelLeftClose aria-hidden="true" />
+          ) : (
+            <PanelLeftOpen aria-hidden="true" />
+          )}
+        </button>
       </div>
 
       <label className="global-search">
@@ -53,12 +77,22 @@ export function Toolbar({
           value={query}
           placeholder={t("toolbar.searchPlaceholder")}
           onChange={(event) => onQueryChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              onQueryChange("");
+            }
+          }}
         />
         {query ? (
           <button
             type="button"
             aria-label={t("toolbar.clearSearch")}
-            onClick={() => onQueryChange("")}
+            onClick={() => {
+              onQueryChange("");
+              searchRef.current?.focus();
+            }}
           >
             <X aria-hidden="true" />
           </button>
@@ -87,34 +121,15 @@ export function Toolbar({
           aria-label={
             theme === "light" ? t("toolbar.darkMode") : t("toolbar.lightMode")
           }
+          title={
+            theme === "light" ? t("toolbar.darkMode") : t("toolbar.lightMode")
+          }
           onClick={onToggleTheme}
         >
           {theme === "light" ? (
             <Moon aria-hidden="true" />
           ) : (
             <Sun aria-hidden="true" />
-          )}
-        </button>
-        <button
-          className="icon-button"
-          type="button"
-          aria-label={
-            sidebarVisible
-              ? t("toolbar.hideSidebar")
-              : t("toolbar.showSidebar")
-          }
-          aria-keyshortcuts="Meta+Shift+S"
-          title={
-            sidebarVisible
-              ? t("toolbar.hideSidebarHelp")
-              : t("toolbar.showSidebarHelp")
-          }
-          onClick={onToggleSidebar}
-        >
-          {sidebarVisible ? (
-            <PanelLeftClose aria-hidden="true" />
-          ) : (
-            <PanelLeftOpen aria-hidden="true" />
           )}
         </button>
       </div>

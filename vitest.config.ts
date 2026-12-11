@@ -3,6 +3,8 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     exclude: [
+      "reports/**",
+      "artifacts/**",
       "packages/app/tests/**",
       "**/node_modules/**",
       "**/dist/**",

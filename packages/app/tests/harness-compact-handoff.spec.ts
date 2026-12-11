@@ -10,8 +10,8 @@ const evidenceDirectory = path.resolve(
 
 const localizedStatus = {
   "zh-Hant": {
-    attention: "Needs attention",
-    running: "Running",
+    attention: "需處理",
+    running: "執行中",
   },
   en: {
     attention: "Needs attention",
@@ -68,6 +68,7 @@ test("UX-002 detail-open hierarchy keeps Inspector usage secondary", async ({
   const detail = page.getByRole("dialog", {
     name: "codex-live session details",
   });
+  await detail.locator(".inspector-context > summary").click();
   const inspectorUsage = detail.locator(".inspector-usage");
   await inspectorUsage.scrollIntoViewIfNeeded();
   await expect(inspectorUsage).toBeVisible();
@@ -79,11 +80,12 @@ test("UX-002 detail-open hierarchy keeps Inspector usage secondary", async ({
     page.getByTestId("project-card-1301"),
     "Idle",
   );
+  const spacing = await assertDetailOpenSpacing(page, selectedRow);
   const overflow = await assertNoHorizontalOverflow(page, detail);
   const axe = await assertFocusedAccessibility(page, ".handoff-project-list");
 
   console.info(
-    `UX002 980x800 en light detail-open: ${JSON.stringify({ selected, anotherRow, overflow, axe })}`,
+    `UX002 980x800 en light detail-open: ${JSON.stringify({ selected, anotherRow, spacing, overflow, axe })}`,
   );
 
   await mkdir(evidenceDirectory, { recursive: true });
@@ -95,6 +97,64 @@ test("UX-002 detail-open hierarchy keeps Inspector usage secondary", async ({
     animations: "disabled",
   });
 });
+
+async function assertDetailOpenSpacing(page: Page, row: Locator) {
+  const evidence = await page.evaluate(() => {
+    const required = (selector: string) => {
+      const element = document.querySelector<HTMLElement>(selector);
+      if (!element) throw new Error(`Missing detail-open element: ${selector}`);
+      return element;
+    };
+    const eyebrow = required(".handoff-content-header .eyebrow");
+    const context = required(".handoff-context-label");
+    const divider = required(".eyebrow-divider");
+    const index = required(".handoff-index-status");
+    const sort = required(".project-sort-control");
+    const select = required(".project-sort-control select");
+    const contextBox = context.getBoundingClientRect();
+    const indexBox = index.getBoundingClientRect();
+    const sortBox = sort.getBoundingClientRect();
+    const selectBox = select.getBoundingClientRect();
+    return {
+      eyebrowDisplay: getComputedStyle(eyebrow).display,
+      dividerDisplay: getComputedStyle(divider).display,
+      indexBelowContext: indexBox.top >= contextBox.bottom,
+      sortContainsSelect:
+        selectBox.left >= sortBox.left && selectBox.right <= sortBox.right,
+    };
+  });
+
+  const rowEvidence = await row.evaluate((element) => {
+    const main = element.querySelector<HTMLElement>(".handoff-row-main");
+    const project = element.querySelector<HTMLElement>(".handoff-row-project");
+    const brief = element.querySelector<HTMLElement>(".handoff-row-brief");
+    if (!main || !project || !brief) {
+      throw new Error("Missing detail-open row structure");
+    }
+    const projectBox = project.getBoundingClientRect();
+    const briefBox = brief.getBoundingClientRect();
+    return {
+      gridTemplateAreas: getComputedStyle(main).gridTemplateAreas,
+      projectWidth: projectBox.width,
+      briefBelowProject: briefBox.top >= projectBox.bottom,
+      briefBorderTopWidth: Number.parseFloat(
+        getComputedStyle(brief).borderTopWidth,
+      ),
+    };
+  });
+
+  expect(evidence).toEqual({
+    eyebrowDisplay: "grid",
+    dividerDisplay: "none",
+    indexBelowContext: true,
+    sortContainsSelect: true,
+  });
+  expect(rowEvidence.gridTemplateAreas).toBe('"project status" "brief brief"');
+  expect(rowEvidence.projectWidth).toBeGreaterThan(0);
+  expect(rowEvidence.briefBelowProject).toBe(true);
+  expect(rowEvidence.briefBorderTopWidth).toBe(0);
+  return { ...evidence, ...rowEvidence };
+}
 
 async function assertCompactHierarchy(row: Locator, expectedStatus: string) {
   await expect(row).toBeVisible();

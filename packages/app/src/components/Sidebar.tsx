@@ -1,16 +1,19 @@
+import type { TFunction } from "i18next";
 import {
   Activity,
   Archive,
+  BarChart3,
   BriefcaseBusiness,
   CircleAlert,
   Clock3,
   Database,
   FolderKanban,
   LayoutDashboard,
-  PanelLeftClose,
+  LifeBuoy,
   Pin,
   Settings,
 } from "lucide-react";
+import { memo, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { projectStatus } from "../lib/project-status";
 import type {
@@ -25,25 +28,59 @@ interface SidebarProps {
   visible: boolean;
   runtimeStatus: RuntimeStatus | null;
   runtimeError: string | null;
+  pendingRecoveryCount?: number;
   onSelect(selection: SidebarSelection): void;
-  onHide(): void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   projects,
   selection,
   visible,
   runtimeStatus,
   runtimeError,
+  pendingRecoveryCount = 0,
   onSelect,
-  onHide,
 }: SidebarProps) {
   const { t } = useTranslation();
-  const clients = clientNames(projects);
-  const visibleProjects = projects.filter((project) => !project.hidden);
+  const counts = useMemo(() => {
+    let visibleCount = 0;
+    let attentionCount = 0;
+    let runningCount = 0;
+    let pinnedCount = 0;
+    let internalCount = 0;
+    let hiddenCount = 0;
+    const clientCounts = new Map<string, number>();
+
+    for (const project of projects) {
+      if (project.client) {
+        const current = clientCounts.get(project.client) ?? 0;
+        clientCounts.set(project.client, project.hidden ? current : current + 1);
+      }
+      if (project.hidden) {
+        hiddenCount += 1;
+        continue;
+      }
+      visibleCount += 1;
+      if (projectStatus(project) === "attention") attentionCount += 1;
+      if (project.liveStatus !== null) runningCount += 1;
+      if (project.pinned) pinnedCount += 1;
+      if (!project.client) internalCount += 1;
+    }
+
+    const clients = [...clientCounts.keys()].sort((a, b) => a.localeCompare(b));
+    return {
+      visibleCount,
+      attentionCount,
+      runningCount,
+      pinnedCount,
+      internalCount,
+      hiddenCount,
+      clients,
+      clientCounts,
+    };
+  }, [projects]);
+
   const healthLabel = sourceHealthLabel(runtimeStatus, runtimeError, t);
-  const count = (predicate: (project: Project) => boolean) =>
-    projects.filter(predicate).length;
   let shortcut = 1;
 
   return (
@@ -52,38 +89,27 @@ export function Sidebar({
       aria-label={t("sidebar.ariaLabel")}
       hidden={!visible}
     >
-      <div className="sidebar-compact-header">
-        <strong>{t("sidebar.workbench")}</strong>
-        <button
-          className="icon-button sidebar-toggle"
-          type="button"
-          aria-label={t("toolbar.hideSidebar")}
-          aria-keyshortcuts="Meta+Shift+S"
-          title={t("toolbar.hideSidebarHelp")}
-          onClick={onHide}
-        >
-          <PanelLeftClose aria-hidden="true" />
-        </button>
-      </div>
-
       <nav className="sidebar-nav" aria-label={t("sidebar.navigationLabel")}>
         <p className="sidebar-section-label">{t("sidebar.handoff")}</p>
         <SidebarItem
           active={selection.kind === "all"}
           icon={<LayoutDashboard />}
           label={t("sidebar.overview")}
-          count={visibleProjects.length}
+          count={counts.visibleCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "all" })}
+        />
+        <SidebarItem
+          active={selection.kind === "usage"}
+          icon={<BarChart3 />}
+          label={t("sidebar.usage")}
+          onClick={() => onSelect({ kind: "usage" })}
         />
         <SidebarItem
           active={selection.kind === "attention"}
           icon={<CircleAlert />}
           label={t("sidebar.attention")}
-          count={count(
-            (project) =>
-              !project.hidden && projectStatus(project) === "attention",
-          )}
+          count={counts.attentionCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "attention" })}
         />
@@ -91,18 +117,22 @@ export function Sidebar({
           active={selection.kind === "running"}
           icon={<Activity />}
           label={t("sidebar.running")}
-          count={count(
-            (project) =>
-              !project.hidden && projectStatus(project) === "running",
-          )}
+          count={counts.runningCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "running" })}
+        />
+        <SidebarItem
+          active={selection.kind === "recovery"}
+          icon={<LifeBuoy />}
+          label={t("sidebar.recovery")}
+          count={pendingRecoveryCount > 0 ? pendingRecoveryCount : undefined}
+          onClick={() => onSelect({ kind: "recovery" })}
         />
         <SidebarItem
           active={selection.kind === "recent"}
           icon={<Clock3 />}
           label={t("sidebar.recent")}
-          count={visibleProjects.length}
+          count={counts.visibleCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "recent" })}
         />
@@ -110,15 +140,15 @@ export function Sidebar({
           active={selection.kind === "pinned"}
           icon={<Pin />}
           label={t("sidebar.pinned")}
-          count={count((project) => project.pinned && !project.hidden)}
+          count={counts.pinnedCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "pinned" })}
         />
 
-        {clients.length > 0 && (
+        {counts.clients.length > 0 && (
           <>
             <p className="sidebar-section-label">{t("common.clients")}</p>
-            {clients.map((client) => (
+            {counts.clients.map((client) => (
               <SidebarItem
                 key={client}
                 active={
@@ -126,10 +156,7 @@ export function Sidebar({
                 }
                 icon={<BriefcaseBusiness />}
                 label={client}
-                count={count(
-                  (project) =>
-                    project.client === client && !project.hidden,
-                )}
+                count={counts.clientCounts.get(client) ?? 0}
                 shortcut={shortcut++}
                 onClick={() => onSelect({ kind: "client", value: client })}
               />
@@ -142,7 +169,7 @@ export function Sidebar({
           active={selection.kind === "internal"}
           icon={<FolderKanban />}
           label={t("common.internal")}
-          count={count((project) => !project.client && !project.hidden)}
+          count={counts.internalCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "internal" })}
         />
@@ -150,7 +177,7 @@ export function Sidebar({
           active={selection.kind === "hidden"}
           icon={<Archive />}
           label={t("common.hidden")}
-          count={count((project) => project.hidden)}
+          count={counts.hiddenCount}
           shortcut={shortcut++}
           onClick={() => onSelect({ kind: "hidden" })}
         />
@@ -188,7 +215,7 @@ export function Sidebar({
       </button>
     </aside>
   );
-}
+});
 
 interface SidebarItemProps {
   active: boolean;
@@ -288,7 +315,7 @@ function sourceHealthState(
 function sourceHealthLabel(
   status: RuntimeStatus | null,
   error: string | null,
-  t: ReturnType<typeof useTranslation>["t"],
+  t: TFunction,
 ): string {
   if (error) return t("sidebar.sourceStatusError");
   if (!status) return t("sidebar.sourceStatusChecking");

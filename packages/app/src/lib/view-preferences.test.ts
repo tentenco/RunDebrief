@@ -3,8 +3,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   PROJECT_SORT_KEY,
+  THEME_PREFERENCE_KEY,
   readProjectSortPreference,
+  readThemeMode,
   writeProjectSortPreference,
+  writeThemeMode,
 } from "./view-preferences";
 
 describe("project sort preference", () => {
@@ -41,5 +44,17 @@ describe("project sort preference", () => {
     expect(() =>
       writeProjectSortPreference(unavailableStorage, "usage-desc"),
     ).not.toThrow();
+  });
+
+  it("reads and writes explicit light/dark theme modes and clears storage for system", () => {
+    expect(readThemeMode(window.localStorage)).toBe("system");
+    writeThemeMode(window.localStorage, "dark");
+    expect(window.localStorage.getItem(THEME_PREFERENCE_KEY)).toBe("dark");
+    expect(readThemeMode(window.localStorage)).toBe("dark");
+    writeThemeMode(window.localStorage, "light");
+    expect(readThemeMode(window.localStorage)).toBe("light");
+    writeThemeMode(window.localStorage, "system");
+    expect(window.localStorage.getItem(THEME_PREFERENCE_KEY)).toBeNull();
+    expect(readThemeMode(window.localStorage)).toBe("system");
   });
 });

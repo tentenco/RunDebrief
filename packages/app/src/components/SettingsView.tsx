@@ -1,20 +1,25 @@
-import { CircleAlert, Languages, Settings } from "lucide-react";
+import { CircleAlert, Languages, Settings, SunMoon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   changeAppLocale,
   currentLocale,
   type AppLocale,
 } from "../i18n";
+import type { ThemeMode } from "../lib/view-preferences";
 
 interface SettingsViewProps {
+  themeMode: ThemeMode;
   runtimeBusy: boolean;
   privacyError: string | null;
+  onThemeModeChange(mode: ThemeMode): void;
   onOpenPrivacySecurity(): void;
 }
 
 export function SettingsView({
+  themeMode,
   runtimeBusy,
   privacyError,
+  onThemeModeChange,
   onOpenPrivacySecurity,
 }: SettingsViewProps) {
   const { t, i18n } = useTranslation();
@@ -23,6 +28,11 @@ export function SettingsView({
     { value: "en", label: t("settings.english") },
     { value: "zh-Hant", label: t("settings.zhHant") },
     { value: "zh-CN", label: t("settings.zhHans") },
+  ];
+  const appearanceChoices: Array<{ value: ThemeMode; label: string }> = [
+    { value: "system", label: t("settings.themeSystem") },
+    { value: "light", label: t("settings.themeLight") },
+    { value: "dark", label: t("settings.themeDark") },
   ];
 
   return (
@@ -38,7 +48,7 @@ export function SettingsView({
           <h2 id="settings-language-title">{t("settings.languageTitle")}</h2>
           <p>{t("settings.languageDescription")}</p>
           <fieldset className="settings-language-options">
-            <legend>{t("settings.languageLegend")}</legend>
+            <legend className="sr-only">{t("settings.languageLegend")}</legend>
             {choices.map((choice) => (
               <label key={choice.value}>
                 <input
@@ -56,6 +66,34 @@ export function SettingsView({
           <output className="sr-only" aria-live="polite">
             {i18n.resolvedLanguage}
           </output>
+        </div>
+      </section>
+
+      <section
+        className="settings-section settings-appearance"
+        aria-labelledby="settings-appearance-title"
+      >
+        <span className="settings-section-icon" aria-hidden="true">
+          <SunMoon />
+        </span>
+        <div className="settings-section-body">
+          <h2 id="settings-appearance-title">{t("settings.appearanceTitle")}</h2>
+          <p>{t("settings.appearanceDescription")}</p>
+          <fieldset className="settings-language-options settings-appearance-options">
+            <legend className="sr-only">{t("settings.appearanceLegend")}</legend>
+            {appearanceChoices.map((choice) => (
+              <label key={choice.value}>
+                <input
+                  type="radio"
+                  name="debrief-theme-mode"
+                  value={choice.value}
+                  checked={themeMode === choice.value}
+                  onChange={() => onThemeModeChange(choice.value)}
+                />
+                <span>{choice.label}</span>
+              </label>
+            ))}
+          </fieldset>
         </div>
       </section>
 

@@ -174,6 +174,78 @@ describe("project status and sort", () => {
 
     expect(projects).toEqual([second, first]);
   });
+
+  it("treats idle and stale as equal priority rank broken by pinned state and activity", () => {
+    const stalePinned = projectFixture({
+      id: 10,
+      name: "stale-pinned",
+      pinned: true,
+      lastActivityAt: new Date(now.getTime() - STALE_AFTER_MS * 3).toISOString(),
+    });
+    const idleUnpinned = projectFixture({
+      id: 11,
+      name: "idle-unpinned",
+      pinned: false,
+      lastActivityAt: new Date(now.getTime() - 60_000).toISOString(),
+    });
+    const staleWithActivity = projectFixture({
+      id: 12,
+      name: "stale-with-activity",
+      pinned: false,
+      lastActivityAt: new Date(now.getTime() - STALE_AFTER_MS * 2).toISOString(),
+    });
+    const idleWithoutActivity = projectFixture({
+      id: 13,
+      name: "idle-without-activity",
+      pinned: false,
+      lastActivityAt: null,
+    });
+
+    expect(projectStatus(stalePinned, now)).toBe("stale");
+    expect(projectStatus(idleUnpinned, now)).toBe("idle");
+    expect(projectStatus(staleWithActivity, now)).toBe("stale");
+    expect(projectStatus(idleWithoutActivity, now)).toBe("idle");
+
+    expect(
+      sortProjects(
+        [idleWithoutActivity, staleWithActivity, idleUnpinned, stalePinned],
+        "priority",
+        now,
+      ).map(({ id }) => id),
+    ).toEqual([10, 11, 12, 13]);
+  });
+
+  it("breaks equal-status and equal-activity ties with raw UTF-16 code-unit name ordering", () => {
+    const sharedActivity = "2026-07-29T10:00:00.000Z";
+    const upperZebra = projectFixture({
+      id: 21,
+      name: "Zebra",
+      lastActivityAt: sharedActivity,
+    });
+    const lowerAlpha = projectFixture({
+      id: 22,
+      name: "alpha",
+      lastActivityAt: sharedActivity,
+    });
+    const proj10 = projectFixture({
+      id: 23,
+      name: "project-10",
+      lastActivityAt: sharedActivity,
+    });
+    const proj2 = projectFixture({
+      id: 24,
+      name: "project-2",
+      lastActivityAt: sharedActivity,
+    });
+
+    expect(
+      sortProjects(
+        [proj2, lowerAlpha, proj10, upperZebra],
+        "priority",
+        now,
+      ).map(({ name }) => name),
+    ).toEqual(["Zebra", "alpha", "project-10", "project-2"]);
+  });
 });
 
 function projectWithUsage(

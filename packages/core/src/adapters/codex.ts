@@ -4,7 +4,9 @@ import path from "node:path";
 import type {
   CoreLogger,
   DiscoveredSessionSource,
+  DiscoverOptions,
   ExtractedMessage,
+  KnownSessionSource,
   ParseOptions,
   ParseResult,
   SessionAdapter,
@@ -23,17 +25,30 @@ import {
   successfulParse,
 } from "./incremental.js";
 import {
+  collectPathKeys,
+  isObject,
+  mapWithConcurrency,
+  readBoundedHeader,
+  scanBufferLines,
+  throwIfAborted,
+  type JsonObject,
+} from "./shared.js";
+import {
   codexTokenUsage,
   exactProviderIdentifier,
   preferCumulativeUsage,
 } from "./usage.js";
 
-interface JsonObject {
-  [key: string]: unknown;
-}
+import { patchFilePaths, staticExecPatches } from "./codex-tool-input.js";
 
+const DISCOVERY_CONCURRENCY = 24;
+const DISCOVERY_INITIAL_READ_LIMIT = 4 * 1024;
 const DISCOVERY_READ_LIMIT = 64 * 1024;
 const USAGE_TAIL_READ_LIMIT = 8 * 1024 * 1024;
+
+const CWD_KEY_MARKER = Buffer.from('"cwd"');
+const CODEX_TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
+const CODEX_TURN_CONTEXT_MARKER = Buffer.from('"turn_context"');
 
 interface CodexUsageState {
   model: string | null;
@@ -48,32 +63,51 @@ export class CodexAdapter implements SessionAdapter {
     private readonly logger: CoreLogger,
   ) {}
 
-  async *discover(): AsyncGenerator<SessionDiscovery> {
-    for await (const sourcePath of walkJsonl(this.sessionsRoot, this.logger)) {
-      const metadata = await readCodexSessionMetadata(sourcePath);
-      if (!metadata) {
-        this.logger.warn(
-          { event: "source_metadata_unavailable", tool: this.tool, sourcePath },
-          "Skipping session with unavailable file metadata",
-        );
-        continue;
-      }
-      const projectPath = metadata.projectPath;
-      if (!projectPath || !path.isAbsolute(projectPath)) {
-        this.logger.warn(
-          { event: "project_path_missing", tool: this.tool, sourcePath },
-          "Skipping Codex session without an absolute cwd",
-        );
-        yield {
-          sourcePath,
-          projectPath: null,
-          tool: this.tool,
-          mtimeMs: metadata.mtimeMs,
-          sourceSizeBytes: metadata.sourceSizeBytes,
-          metadataBytesRead: metadata.metadataBytesRead,
-        };
-      } else {
-        yield {
+  async *discover(
+    options?: DiscoverOptions,
+  ): AsyncGenerator<SessionDiscovery> {
+    throwIfAborted(options?.signal);
+    const sourcePaths = await collectJsonlPaths(
+      this.sessionsRoot,
+      this.logger,
+      options?.signal,
+    );
+    if (sourcePaths.length === 0) return;
+
+    const knownSources = options?.knownSources;
+    const discovered = await mapWithConcurrency(
+      sourcePaths,
+      DISCOVERY_CONCURRENCY,
+      async (sourcePath): Promise<SessionDiscovery | null> => {
+        const known = knownSources?.get(sourcePath);
+        const metadata = await resolveCodexSessionMetadata(sourcePath, known);
+        if (!metadata) {
+          this.logger.warn(
+            {
+              event: "source_metadata_unavailable",
+              tool: this.tool,
+              sourcePath,
+            },
+            "Skipping session with unavailable file metadata",
+          );
+          return null;
+        }
+        const projectPath = metadata.projectPath;
+        if (!projectPath || !path.isAbsolute(projectPath)) {
+          this.logger.warn(
+            { event: "project_path_missing", tool: this.tool, sourcePath },
+            "Skipping Codex session without an absolute cwd",
+          );
+          return {
+            sourcePath,
+            projectPath: null,
+            tool: this.tool,
+            mtimeMs: metadata.mtimeMs,
+            sourceSizeBytes: metadata.sourceSizeBytes,
+            metadataBytesRead: metadata.metadataBytesRead,
+          };
+        }
+        return {
           sourcePath,
           projectPath,
           tool: this.tool,
@@ -81,7 +115,12 @@ export class CodexAdapter implements SessionAdapter {
           sourceSizeBytes: metadata.sourceSizeBytes,
           metadataBytesRead: metadata.metadataBytesRead,
         };
-      }
+      },
+      options?.signal,
+    );
+
+    for (const item of discovered) {
+      if (item !== null) yield item;
     }
   }
 
@@ -161,10 +200,25 @@ export class CodexAdapter implements SessionAdapter {
           }
 
           if (
+            payload.type === "custom_tool_call" &&
+            typeof payload.input === "string"
+          ) {
+            if (payload.name === "exec" || payload.name === "functions.exec") {
+              for (const patch of staticExecPatches(payload.input)) {
+                collectPatchPaths(patch, source.projectPath, touchedFiles);
+              }
+            } else if (
+              payload.name === "apply_patch" ||
+              payload.name === "functions.apply_patch"
+            ) {
+              collectPatchPaths(payload.input, source.projectPath, touchedFiles);
+            }
+          } else if (
             (payload.type === "function_call" ||
-              payload.type === "custom_tool_call") &&
+              (payload.type === "custom_tool_call" && !("input" in payload))) &&
             typeof payload.arguments === "string"
           ) {
+            // Legacy records keep their JSON-argument/path-key behavior.
             collectCodexToolPaths(
               payload.arguments,
               source.projectPath,
@@ -226,6 +280,7 @@ export class CodexAdapter implements SessionAdapter {
       this.logger,
       {
         signal: options.signal,
+        lineFilter: isCodexUsageCandidateLine,
         onRecord(unknownRecord) {
           if (!isObject(unknownRecord)) return;
           const timestamp =
@@ -255,6 +310,13 @@ export class CodexAdapter implements SessionAdapter {
       },
     };
   }
+}
+
+function isCodexUsageCandidateLine(line: Buffer): boolean {
+  return (
+    line.includes(CODEX_TOKEN_COUNT_MARKER) ||
+    line.includes(CODEX_TURN_CONTEXT_MARKER)
+  );
 }
 
 function collectCodexUsage(
@@ -288,34 +350,93 @@ function collectCodexUsage(
   }
 }
 
-async function* walkJsonl(
+async function collectJsonlPaths(
   root: string,
   logger: CoreLogger,
-): AsyncGenerator<string> {
-  let entries: Dirent[];
-  try {
-    entries = await fs.readdir(root, { withFileTypes: true });
-  } catch (error) {
-    logger.warn(
-      {
-        event: "source_root_unavailable",
-        tool: "codex",
-        path: root,
-        reason: error instanceof Error ? error.message : String(error),
-      },
-      "Codex source root unavailable",
-    );
-    return;
-  }
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const files: string[] = [];
+  let pendingDirs: string[] = [root];
 
-  for (const entry of entries) {
-    const entryPath = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      yield* walkJsonl(entryPath, logger);
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-      yield entryPath;
+  while (pendingDirs.length > 0) {
+    throwIfAborted(signal);
+    const currentBatch = pendingDirs;
+    pendingDirs = [];
+
+    const results = await mapWithConcurrency(
+      currentBatch,
+      DISCOVERY_CONCURRENCY,
+      async (dir) => {
+        let entries: Dirent[];
+        try {
+          entries = await fs.readdir(dir, { withFileTypes: true });
+        } catch (error) {
+          logger.warn(
+            {
+              event: "source_root_unavailable",
+              tool: "codex",
+              path: dir,
+              reason: error instanceof Error ? error.message : String(error),
+            },
+            "Codex source root unavailable",
+          );
+          return { subdirs: [] as string[], jsonlFiles: [] as string[] };
+        }
+
+        const subdirs: string[] = [];
+        const jsonlFiles: string[] = [];
+        for (const entry of entries) {
+          const entryPath = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            subdirs.push(entryPath);
+          } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+            jsonlFiles.push(entryPath);
+          }
+        }
+        return { subdirs, jsonlFiles };
+      },
+      signal,
+    );
+
+    for (const result of results) {
+      for (const subdir of result.subdirs) pendingDirs.push(subdir);
+      for (const file of result.jsonlFiles) files.push(file);
     }
   }
+
+  files.sort((left, right) => left.localeCompare(right));
+  return files;
+}
+
+async function resolveCodexSessionMetadata(
+  sourcePath: string,
+  known: KnownSessionSource | undefined,
+): Promise<{
+  projectPath: string | null;
+  mtimeMs: number;
+  sourceSizeBytes: number;
+  metadataBytesRead: number;
+} | null> {
+  if (known && path.isAbsolute(known.projectPath)) {
+    try {
+      const stat = await fs.stat(sourcePath);
+      if (
+        stat.size > 0 &&
+        (known.sourceSizeBytes === undefined ||
+          (known.sourceSizeBytes > 0 && stat.size >= known.sourceSizeBytes))
+      ) {
+        return {
+          projectPath: known.projectPath,
+          mtimeMs: stat.mtimeMs,
+          sourceSizeBytes: stat.size,
+          metadataBytesRead: 0,
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return readCodexSessionMetadata(sourcePath);
 }
 
 async function readCodexSessionMetadata(sourcePath: string): Promise<{
@@ -328,33 +449,15 @@ async function readCodexSessionMetadata(sourcePath: string): Promise<{
   try {
     handle = await fs.open(sourcePath, "r");
     const stat = await handle.stat();
-    const length = Math.min(stat.size, DISCOVERY_READ_LIMIT);
-    const buffer = Buffer.allocUnsafe(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, 0);
-    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const record: unknown = JSON.parse(line);
-        if (!isObject(record) || !isObject(record.payload)) continue;
-        if (
-          (record.type === "session_meta" || record.type === "turn_context") &&
-          typeof record.payload.cwd === "string"
-        ) {
-          return {
-            projectPath: record.payload.cwd,
-            mtimeMs: stat.mtimeMs,
-            sourceSizeBytes: stat.size,
-            metadataBytesRead: bytesRead,
-          };
-        }
-      } catch {
-        continue;
-      }
-    }
+    const { value, bytesRead } = await readBoundedHeader(
+      handle,
+      stat.size,
+      DISCOVERY_INITIAL_READ_LIMIT,
+      DISCOVERY_READ_LIMIT,
+      scanCodexCwd,
+    );
     return {
-      projectPath: null,
+      projectPath: value,
       mtimeMs: stat.mtimeMs,
       sourceSizeBytes: stat.size,
       metadataBytesRead: bytesRead,
@@ -364,6 +467,30 @@ async function readCodexSessionMetadata(sourcePath: string): Promise<{
   } finally {
     await handle?.close();
   }
+}
+
+function scanCodexCwd(
+  buffer: Buffer,
+  includeTrailingLine: boolean,
+): string | null {
+  return scanBufferLines(buffer, includeTrailingLine, (line) => {
+    if (!line.includes(CWD_KEY_MARKER)) return null;
+    const text = line.toString("utf8").trim();
+    if (!text) return null;
+    try {
+      const record: unknown = JSON.parse(text);
+      if (!isObject(record) || !isObject(record.payload)) return null;
+      if (
+        (record.type === "session_meta" || record.type === "turn_context") &&
+        typeof record.payload.cwd === "string"
+      ) {
+        return record.payload.cwd;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  });
 }
 
 function collectCodexToolPaths(
@@ -388,38 +515,16 @@ function collectCodexToolPaths(
       : isObject(decoded) && typeof decoded.input === "string"
         ? decoded.input
         : rawArguments;
-  for (const match of patchText.matchAll(
-    /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm,
-  )) {
-    const candidate = match[1];
-    if (!candidate) continue;
-    const normalized = normalizeTouchedFile(candidate, projectPath);
-    if (normalized) output.add(normalized);
-  }
+  collectPatchPaths(patchText, projectPath, output);
 }
 
-function collectPathKeys(
-  value: JsonObject,
+function collectPatchPaths(
+  patchText: string,
   projectPath: string,
   output: Set<string>,
 ): void {
-  for (const [key, child] of Object.entries(value)) {
-    if (
-      typeof child === "string" &&
-      ["file_path", "path", "notebook_path"].includes(key)
-    ) {
-      const normalized = normalizeTouchedFile(child, projectPath);
-      if (normalized) output.add(normalized);
-    } else if (isObject(child)) {
-      collectPathKeys(child, projectPath, output);
-    } else if (Array.isArray(child)) {
-      for (const item of child) {
-        if (isObject(item)) collectPathKeys(item, projectPath, output);
-      }
-    }
+  for (const candidate of patchFilePaths(patchText)) {
+    const normalized = normalizeTouchedFile(candidate, projectPath);
+    if (normalized) output.add(normalized);
   }
-}
-
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

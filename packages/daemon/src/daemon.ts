@@ -5,12 +5,15 @@ import type { SessionFileWatcher } from "./watcher.js";
 
 const POLL_INTERVAL_MS = 30_000;
 const INITIAL_BACKFILL_BATCH_SIZE = 10;
+const MAX_TARGET_SOURCE_PATHS = 128;
 
 export class DebriefDaemon {
   private interval: NodeJS.Timeout | null = null;
   private cyclePromise: Promise<void> | null = null;
   private scanAbortController: AbortController | null = null;
   private needsScan = true;
+  private readonly pendingScanTargets = new Map<string, number>();
+  private observationVersion = 0;
   private stopping = false;
 
   constructor(
@@ -38,10 +41,13 @@ export class DebriefDaemon {
 
   noteSessionObserved(sourcePath: string, observedAt: Date): void {
     this.processor.observe(sourcePath, observedAt);
+    this.observationVersion += 1;
+    this.pendingScanTargets.set(sourcePath, this.observationVersion);
     this.needsScan = true;
   }
 
   noteSessionRemoved(sourcePath: string): void {
+    this.pendingScanTargets.delete(sourcePath);
     this.processor.forget(sourcePath);
   }
 
@@ -66,11 +72,24 @@ export class DebriefDaemon {
   private async performCycle(): Promise<void> {
     try {
       if (this.needsScan) {
+        const targetSnapshot = [...this.pendingScanTargets.entries()].slice(
+          0,
+          MAX_TARGET_SOURCE_PATHS,
+        );
         const abortController = new AbortController();
         this.scanAbortController = abortController;
         this.needsScan = false;
         try {
-          await this.scanner.scan({ signal: abortController.signal });
+          await this.scanner.scan({
+            signal: abortController.signal,
+            targetSourcePaths: targetSnapshot.map(([sourcePath]) => sourcePath),
+          });
+          for (const [sourcePath, version] of targetSnapshot) {
+            if (this.pendingScanTargets.get(sourcePath) === version) {
+              this.pendingScanTargets.delete(sourcePath);
+            }
+          }
+          if (this.pendingScanTargets.size > 0) this.needsScan = true;
         } finally {
           if (this.scanAbortController === abortController) {
             this.scanAbortController = null;
@@ -124,5 +143,16 @@ export class DebriefDaemon {
     }
 
     await this.processor.processAllObserved();
+    try {
+      await this.processor.processDueFallbacks();
+    } catch (error) {
+      this.logger.error(
+        {
+          event: "fallback_retry_failed",
+          reason: error instanceof Error ? error.message : String(error),
+        },
+        "Fallback retry failed; daemon cycle continues",
+      );
+    }
   }
 }

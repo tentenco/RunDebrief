@@ -2,10 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  ClaudeCodeAdapter,
-  decodeClaudeProjectPath,
-} from "../adapters/claude-code.js";
+import { ClaudeCodeAdapter } from "../adapters/claude-code.js";
 import { silentLogger } from "./helpers.js";
 
 const temporaryDirectories: string[] = [];
@@ -41,7 +38,6 @@ describe("ClaudeCodeAdapter", () => {
       `${JSON.stringify({ type: "system", timestamp: "2026-01-01T00:00:00Z" })}\n`,
     );
 
-    await expect(decodeClaudeProjectPath(encoded)).resolves.toBe(projectPath);
     const adapter = new ClaudeCodeAdapter(
       path.join(root, "sources"),
       silentLogger(),
@@ -215,6 +211,125 @@ describe("ClaudeCodeAdapter", () => {
         cumulativeUsage: null,
         usageEvents: expect.any(Array),
       },
+    });
+  });
+
+  it("resolves greedy longest hyphen-joined directory segment over split subdirectories", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "debrief-claude-"));
+    temporaryDirectories.push(root);
+    const parentDir = path.join(root, "a");
+    const hyphenDir = path.join(parentDir, "b-c");
+    const splitDir = path.join(parentDir, "b", "c");
+    await fs.mkdir(hyphenDir, { recursive: true });
+    await fs.mkdir(splitDir, { recursive: true });
+
+    // Both /a/b-c and /a/b/c produce the exact same encoded directory name.
+    const encoded = hyphenDir.replaceAll(path.sep, "-");
+    expect(splitDir.replaceAll(path.sep, "-")).toBe(encoded);
+
+    const sourceDirectory = path.join(root, "sources", encoded);
+    await fs.mkdir(sourceDirectory, { recursive: true });
+    await fs.writeFile(
+      path.join(sourceDirectory, "session.jsonl"),
+      `${JSON.stringify({ type: "system", timestamp: "2026-01-01T00:00:00Z" })}\n`,
+    );
+
+    const adapter = new ClaudeCodeAdapter(
+      path.join(root, "sources"),
+      silentLogger(),
+    );
+    const discovered = [];
+    for await (const source of adapter.discover()) discovered.push(source);
+
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]?.projectPath).toBe(hyphenDir);
+    expect(discovered[0]?.metadataBytesRead).toBe(0);
+  });
+
+  it("safely handles hyphen-heavy missing directories with and without cwd headers", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "debrief-claude-"));
+    temporaryDirectories.push(root);
+    const existingDecoy = path.join(root, "work", "alpha");
+    await fs.mkdir(existingDecoy, { recursive: true });
+
+    const missingHyphenLeaf = path.join(
+      root,
+      "work",
+      "alpha-beta-gamma-delta-epsilon-zeta-eta-theta",
+    );
+    const encodedWithHeader = missingHyphenLeaf.replaceAll(path.sep, "-");
+    const sourceDirWithHeader = path.join(root, "sources", encodedWithHeader);
+    await fs.mkdir(sourceDirWithHeader, { recursive: true });
+    const headerCwd = path.join(root, "work", "alpha_beta.gamma");
+    await fs.writeFile(
+      path.join(sourceDirWithHeader, "session.jsonl"),
+      `${JSON.stringify({ type: "user", cwd: headerCwd, message: { role: "user", content: "hi" } })}\n`,
+    );
+
+    const encodedFallbackOnly = path
+      .join(root, "missing-one-two-three-four-five-six-seven-eight")
+      .replaceAll(path.sep, "-");
+    const sourceDirFallbackOnly = path.join(root, "sources", encodedFallbackOnly);
+    await fs.mkdir(sourceDirFallbackOnly, { recursive: true });
+    await fs.writeFile(
+      path.join(sourceDirFallbackOnly, "session.jsonl"),
+      `${JSON.stringify({ type: "system", timestamp: "2026-01-01T00:00:00Z" })}\n`,
+    );
+
+    const adapter = new ClaudeCodeAdapter(
+      path.join(root, "sources"),
+      silentLogger(),
+    );
+    const discovered = [];
+    for await (const source of adapter.discover()) discovered.push(source);
+
+    expect(discovered).toHaveLength(2);
+    const withHeader = discovered.find((entry) =>
+      entry.sourcePath.startsWith(sourceDirWithHeader),
+    );
+    const fallbackOnly = discovered.find((entry) =>
+      entry.sourcePath.startsWith(sourceDirFallbackOnly),
+    );
+    expect(withHeader?.projectPath).toBe(headerCwd);
+    expect(fallbackOnly?.projectPath).toBe(
+      `${path.sep}${encodedFallbackOnly.split("-").filter(Boolean).join(path.sep)}`,
+    );
+  });
+
+  it("reuses knownSources without reading headers during steady-state discovery", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "debrief-claude-known-"));
+    temporaryDirectories.push(root);
+    const projectPath = path.join(root, "team_alpha.v2", "sample_repo");
+    await fs.mkdir(projectPath, { recursive: true });
+    const encoded = projectPath.replaceAll(/[\/_.]/g, "-");
+    const sourceDirectory = path.join(root, "sources", encoded);
+    await fs.mkdir(sourceDirectory, { recursive: true });
+    const sessionPath = path.join(sourceDirectory, "session.jsonl");
+    await fs.writeFile(
+      sessionPath,
+      `${JSON.stringify({ type: "user", cwd: projectPath, message: { role: "user", content: "hi" } })}\n`,
+    );
+    const size = (await fs.stat(sessionPath)).size;
+
+    const adapter = new ClaudeCodeAdapter(
+      path.join(root, "sources"),
+      silentLogger(),
+    );
+    const steady = [];
+    for await (const source of adapter.discover({
+      knownSources: new Map([
+        [sessionPath, { projectPath, sourceSizeBytes: size }],
+      ]),
+    })) {
+      steady.push(source);
+    }
+
+    expect(steady).toHaveLength(1);
+    expect(steady[0]).toMatchObject({
+      sourcePath: sessionPath,
+      projectPath,
+      metadataBytesRead: 0,
+      sourceSizeBytes: size,
     });
   });
 });

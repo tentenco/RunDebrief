@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { copyBundledLicenses } from "./runtime-licenses.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -30,7 +31,9 @@ await Promise.all([
   fs.mkdir(path.join(outputDirectory, "node_modules"), { recursive: true }),
 ]);
 
-await esbuild.build({
+const bundle = await esbuild.build({
+  absWorkingDir: repoRoot,
+  metafile: true,
   entryPoints: [path.join(packageDirectory, "src", "cli.ts")],
   outfile: path.join(outputDirectory, "dist", "cli.mjs"),
   bundle: true,
@@ -44,6 +47,8 @@ await esbuild.build({
   logLevel: "info",
 });
 
+await copyBundledLicenses(bundle.metafile, repoRoot, outputDirectory);
+
 const nodeExecutable = await fs.realpath(process.execPath);
 const nodeLicense = await resolveNodeLicense(nodeExecutable);
 await fs.copyFile(nodeExecutable, path.join(outputDirectory, "bin", "node"));
@@ -55,6 +60,14 @@ await fs.copyFile(
 await fs.copyFile(
   path.join(repoRoot, "packages", "core", "migrations", "001_initial.sql"),
   path.join(outputDirectory, "migrations", "001_initial.sql"),
+);
+await fs.copyFile(
+  path.join(repoRoot, "packages", "core", "migrations", "002_antigravity.sql"),
+  path.join(outputDirectory, "migrations", "002_antigravity.sql"),
+);
+await fs.copyFile(
+  path.join(repoRoot, "packages", "core", "migrations", "003_indexes.sql"),
+  path.join(outputDirectory, "migrations", "003_indexes.sql"),
 );
 
 const betterSqliteRoot = await copyPackage(requireFromCore, "better-sqlite3", [

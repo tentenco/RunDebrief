@@ -10,7 +10,7 @@
 
 面向编程 Agent 的开源工作接续层。
 
-**macOS alpha · Claude Code + Codex · Apache-2.0**
+**macOS alpha · Claude Code + Codex + Antigravity CLI · Apache-2.0**
 
 [代码仓库](https://github.com/tentenco/RunDebrief) · [Issues](https://github.com/tentenco/RunDebrief/issues) · [安全](https://github.com/tentenco/RunDebrief/security) · [Releases](https://github.com/tentenco/RunDebrief/releases)
 
@@ -34,7 +34,7 @@ RunDebrief 将受支持的本地历史整理为以项目为中心的 handoff：�
 
 当前 alpha 是使用 Tauri、React、TypeScript、Rust 与 SQLite 构建的 macOS 桌面 App。
 
-- 发现本地 Claude Code 与 Codex 历史，而不修改原始文件。
+- 发现本地 Claude Code、Codex 与 Antigravity CLI 历史，不修改原始文件。
 - 按项目、提供商、时间和检测到的 runtime 状态整理工作。
 - 查看摘要、阻塞项、下一步、关键文件与 token 使用证据。
 - 查看摘要背后最新的原始 user／assistant turns。
@@ -51,7 +51,7 @@ RunDebrief 将受支持的本地历史整理为以项目为中心的 handoff：�
 
 ## 隐私与网络边界
 
-RunDebrief 将 `~/.claude` 与 `~/.codex` 视为只读的来源历史。Incremental scanner 会建立独立的本地 SQLite index，不会重写来源 transcript。
+RunDebrief 将 `~/.claude`、`~/.codex` 与 `~/.gemini/antigravity-cli/conversations` 视为只读的来源历史。Incremental scanner 会建立独立的本地 SQLite index，不会重写来源 transcript。
 
 AI 摘要是明确的网络边界。当 `~/.debrief/config.json` 配置了 `gatewayUrl` 与模型时，选取的 run 内容可能发送到用户指定、兼容 OpenAI API 的 gateway。未配置 gateway 时，已结束的 session 会使用 deterministic local fallback，且不会发起摘要网络请求。
 
@@ -63,7 +63,7 @@ AI 摘要是明确的网络边界。当 `~/.debrief/config.json` 配置了 `gate
 
 - 仅支持 macOS；Windows 与 Linux build 尚未发布。
 - 尚无完成签名与 Apple 公证的公开 binary。
-- 当前仅支持 Claude Code 与 Codex 两种历史 adapter。
+- 支持 Claude Code、Codex 与 Antigravity CLI（SQLite/protobuf、step format 0）历史 adapter。Antigravity IDE 记录另存，未纳入导入；CLI token 总量当前仍显示无数据。
 - App UI 支持 English、繁体中文与简体中文，尚未提供其他语言。
 - 尚无 iOS App、hosted sync、push notification、approval flow 或 remote prompting。
 - 摘要可能不完整或错误；仍须检查来源证据、代码、diff 与测试。
@@ -118,7 +118,7 @@ pnpm --filter @debrief/app tauri dev
 ## 架构
 
 ```text
-~/.claude + ~/.codex (read-only)
+~/.claude + ~/.codex + ~/.gemini/antigravity-cli/conversations (read-only)
               │
               ▼
       adapters + incremental scanner
@@ -176,3 +176,9 @@ RunDebrief 是 [Tenten](https://tenten.co/) 在 AI、软件与产品设计交汇
 ## 许可证
 
 源代码采用 [Apache License 2.0](./LICENSE)。该许可证允许商业使用与修改，并包含明确的专利授权；但不允许暗示官方背书，也不授权在合理标明来源之外使用 Tenten 项目标志。详情请参阅 [TRADEMARKS.md](./TRADEMARKS.md)。
+
+### Antigravity CLI 工作记录
+
+扫描器会导入 `~/.gemini/antigravity-cli/conversations/*.db` 的既有对话，并监控数据库及 WAL 变化。开发／测试可用 `DEBRIEF_ANTIGRAVITY_ROOT` 指定独立来源目录。项目工作记录可查看原始用户输入及 Agent 回复，支持复制原文与加载更早对话；思考内容与工具通知不会被当作输入或回复。
+
+Core 的 `002_antigravity.sql` 升级会扩展工具限制，保留 Session ID、摘要、用量及项目设置。更新现有安装前应备份 Debrief 索引；Antigravity 原始数据库只会通过只读连接读取，不会被升级。
